@@ -15,6 +15,7 @@ struct Caja { int x = 0, y = 0, w = 0, h = 0; bool operator==(const Caja&) const
 struct Medidas {
     double icono = 48, separacion = 16, margen = 14, radio = 18, marco = 1;
     bool nombres = true;
+    bool operator==(const Medidas&) const = default;
 };
 
 // Medidas ya convertidas a píxeles de la pantalla.
@@ -119,6 +120,29 @@ inline Caja encajar(Caja c, Caja zona) {
     c.y = std::clamp(c.y, zona.y, std::max(zona.y, zona.y + zona.h - c.h));
     return c;
 }
+
+// Guías de alineación: acerca la caja (o el borde que se arrastra) a los demás paneles y a la pantalla.
+struct Iman { int dx = 0, dy = 0; std::optional<int> lineaX, lineaY; };
+
+inline Iman alinear(Caja c, const std::vector<Caja>& otros, Caja zona, int umbral, unsigned bordes) {
+    auto eje = [&](int a, int largo, bool mueveA, bool mueveB, auto inicio, auto tamano, int& d, std::optional<int>& linea) {
+        int mejor = umbral + 1;
+        auto probar = [&](int mio, int suyo) { if (std::abs(suyo - mio) < mejor) { mejor = std::abs(suyo - mio); d = suyo - mio; linea = suyo; } };
+        auto contra = [&](const Caja& o) {
+            const int p = inicio(o), q = p + tamano(o);
+            for (int suyo : {p, q}) { if (mueveA) probar(a, suyo); if (mueveB) probar(a + largo, suyo); }
+            if (mueveA && mueveB) probar(a + largo / 2, p + (q - p) / 2);
+        };
+        for (auto& o : otros) contra(o);
+        contra(zona);
+    };
+    Iman r; const bool mover = bordes == Ninguno;
+    eje(c.x, c.w, mover || (bordes & Izq), mover || (bordes & Der), [](const Caja& o) { return o.x; }, [](const Caja& o) { return o.w; }, r.dx, r.lineaX);
+    eje(c.y, c.h, mover || (bordes & Arriba), mover || (bordes & Abajo), [](const Caja& o) { return o.y; }, [](const Caja& o) { return o.h; }, r.dy, r.lineaY);
+    return r;
+}
+
+inline bool tocan(const Caja& a, const Caja& b) { return a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h; }
 
 struct Colocado { Caja caja; Medidas medidas; bool reducido = false; };
 

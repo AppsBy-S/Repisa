@@ -76,6 +76,14 @@ int main() {
         const Caja g{137, 211, 503, 317}; const auto a = colocar(4, g, 120, 120, zona, {});
         comprobar(a && a->caja == g, "posicion exacta al pixel");
     }
+    { // Guías de alineación.
+        const std::vector<Caja> otros{{500, 300, 200, 100}};
+        auto a = alinear({503, 600, 80, 60}, otros, zona, 6, 0); comprobar(a.dx == -3 && a.lineaX == 500 && !a.lineaY, "alinea a la izquierda");
+        a = alinear({620, 404, 85, 60}, otros, zona, 6, 0); comprobar(a.dx == -5 && a.lineaX == 700 && a.dy == -4 && a.lineaY == 400, "alinea derecha y debajo");
+        a = alinear({507, 600, 80, 60}, otros, zona, 6, 0); comprobar(a.dx == 0 && !a.lineaX, "fuera del umbral no atrae");
+        a = alinear({4, 600, 80, 60}, {}, zona, 6, Der); comprobar(!a.lineaX && a.dx == 0, "al redimensionar solo cuenta el borde arrastrado");
+        comprobar(tocan({0, 0, 10, 10}, {9, 9, 5, 5}) && !tocan({0, 0, 10, 10}, {10, 0, 5, 5}), "solape");
+    }
     auto lee = [](const char* s) { return json::Lector(s).leer(); };
     auto v = lee("\xEF\xBB\xBF{\"a\": [1, -2.5, true, null], \"\\u00f1\": \"\\ud83d\\ude00 \\\\ \\\"\", \"z\": {}}");
     comprobar(v.has_value(), "JSON valido");

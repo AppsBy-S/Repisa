@@ -3,22 +3,33 @@
 #include <shlobj.h>
 #include <shellapi.h>
 #include <shobjidl.h>
+#include <shlwapi.h>
 #include <wrl/client.h>
 #include <algorithm>
 #pragma comment(lib, "shell32")
 #pragma comment(lib, "ole32")
+#pragma comment(lib, "shlwapi")
 #pragma comment(lib, "gdi32")
 #pragma comment(lib, "user32")
 using Microsoft::WRL::ComPtr;
 
+std::wstring carpetaPrograma() {
+    std::wstring r(32768, 0);
+    r.resize(GetModuleFileNameW(nullptr, r.data(), DWORD(r.size())));
+    return r.substr(0, r.rfind(L'\\') + 1);
+}
+
 std::wstring expandir(const std::wstring& d) {
-    const DWORD n = ExpandEnvironmentStringsW(d.c_str(), nullptr, 0);
-    if (!n) return d;
-    std::wstring r(n, L'\0');
-    ExpandEnvironmentStringsW(d.c_str(), r.data(), n);
-    r.resize(n - 1);
+    std::wstring r = d;
+    if (const DWORD n = ExpandEnvironmentStringsW(d.c_str(), nullptr, 0)) {
+        r.resize(n); ExpandEnvironmentStringsW(d.c_str(), r.data(), n); r.resize(n - 1);
+    }
+    if (!r.empty() && r.find(L':') == r.npos && !r.starts_with(L"\\\\")) r = carpetaPrograma() + r;
     return r;
 }
+
+bool esWeb(const std::wstring& d) { return !_wcsnicmp(d.c_str(), L"https://", 8) || !_wcsnicmp(d.c_str(), L"http://", 7); }
+bool esPapelera(const std::wstring& d) { return !_wcsicmp(d.c_str(), L"shell:RecycleBinFolder"); }
 
 static BITMAPINFO formato(int w, int h) {
     BITMAPINFO b{};
@@ -62,25 +73,50 @@ static void generico(Icono& ic) {
     DeleteDC(dc); DestroyIcon(s.hIcon);
 }
 
+// Un .lnk puede existir y apuntar a algo que ya no está.
+static bool destinoPerdido(const std::wstring& ruta) {
+    if (ruta.size() < 4 || _wcsicmp(ruta.c_str() + ruta.size() - 4, L".lnk")) return false;
+    ComPtr<IShellLinkW> l; ComPtr<IPersistFile> a; wchar_t t[1024]{};
+    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&l))) || FAILED(l.As(&a)) || FAILED(a->Load(ruta.c_str(), STGM_READ)) ||
+        l->GetPath(t, 1024, nullptr, 0) != S_OK || !t[0] || t[1] != L':') return false;
+    const wchar_t raiz[] = {t[0], L':', L'\\', 0};
+    if (GetDriveTypeW(raiz) != DRIVE_FIXED) return false;   // una unidad extraible o de red puede volver
+    return GetFileAttributesW(t) == INVALID_FILE_ATTRIBUTES && (GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND);
+}
+
 Icono cargarIcono(const std::wstring& destino, int lado) {
-    Icono ic; ic.lado = lado; ic.px.assign(size_t(lado) * lado, 0);
+    Icono ic; ic.destino = destino; ic.lado = lado; ic.px.assign(size_t(lado) * lado, 0);
+    std::wstring ruta = expandir(destino);
+    if (esWeb(destino)) {   // las webs llevan el icono del navegador predeterminado
+        wchar_t exe[1024]; DWORD n = 1024;
+        if (SUCCEEDED(AssocQueryStringW(ASSOCF_NONE, ASSOCSTR_EXECUTABLE, L"https", L"open", exe, &n))) ruta = exe;
+    }
     ComPtr<IShellItemImageFactory> f;
-    if (FAILED(SHCreateItemFromParsingName(expandir(destino).c_str(), nullptr, IID_PPV_ARGS(&f)))) {
+    if (ruta.empty() || FAILED(SHCreateItemFromParsingName(ruta.c_str(), nullptr, IID_PPV_ARGS(&f)))) {
         ic.existe = false; generico(ic); return ic;
     }
     HBITMAP bmp = nullptr;
     bool ok = SUCCEEDED(f->GetImage({lado, lado}, SIIGBF_ICONONLY, &bmp)) && copiar(bmp, ic);
     if (bmp) DeleteObject(bmp);
     if (!ok) generico(ic);
+    ic.existe = !destinoPerdido(ruta);
     return ic;
 }
 
 int abrirDestino(const std::wstring& destino) {
     const std::wstring d = expandir(destino);
-    PIDLIST_ABSOLUTE id = nullptr;
-    if (FAILED(SHParseDisplayName(d.c_str(), nullptr, &id, 0, nullptr))) {
+    if (esWeb(destino)) return INT_PTR(ShellExecuteW(nullptr, L"open", destino.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) > 32 ? 0 : 1;
+    PIDLIST_ABSOLUTE id = nullptr; SFGAOF tipo = 0;
+    if (FAILED(SHParseDisplayName(d.c_str(), nullptr, &id, SFGAO_FOLDER | SFGAO_FILESYSTEM, &tipo))) {
         MessageBoxW(nullptr, (L"No se encuentra:\n" + d).c_str(), L"Repisa", MB_ICONWARNING | MB_SETFOREGROUND);
         return 1;
+    }
+    if ((tipo & SFGAO_FOLDER) && !(tipo & SFGAO_FILESYSTEM)) {
+        // Carpetas virtuales, como la Papelera: ShellExecuteEx puede terminar bien sin mostrar nada si otro
+        // programa gestiona las carpetas. El Explorador siempre sabe abrirlas.
+        CoTaskMemFree(id);
+        wchar_t win[MAX_PATH]; GetWindowsDirectoryW(win, MAX_PATH);
+        return INT_PTR(ShellExecuteW(nullptr, nullptr, (std::wstring(win) + L"\\explorer.exe").c_str(), d.c_str(), nullptr, SW_SHOWNORMAL)) > 32 ? 0 : 1;
     }
     std::wstring carpeta;
     if (d.size() > 2 && d[1] == L':') carpeta = d.substr(0, d.rfind(L'\\') + 1);
@@ -91,4 +127,29 @@ int abrirDestino(const std::wstring& destino) {
     const BOOL ok = ShellExecuteExW(&e);
     CoTaskMemFree(id);
     return ok ? 0 : 1;
+}
+
+std::wstring nombreBonito(std::wstring n) {
+    for (auto ext : {L".lnk", L".url", L".exe"})
+        if (n.size() > 4 && !_wcsicmp(n.c_str() + n.size() - 4, ext)) { n.resize(n.size() - 4); break; }
+    return n;
+}
+
+std::wstring importarDestino(const std::wstring& ruta) {
+    constexpr std::wstring_view apps = L"::{4234D49B-0245-4DF3-B780-3893943456E1}\\";
+    if (!_wcsnicmp(ruta.c_str(), apps.data(), apps.size())) return L"shell:AppsFolder\\" + ruta.substr(apps.size());
+    if (!_wcsicmp(ruta.c_str(), L"::{645FF040-5081-101B-9F08-00AA002F954E}")) return L"shell:RecycleBinFolder";
+    const std::wstring ext = ruta.size() > 4 ? ruta.substr(ruta.size() - 4) : L"";
+    if (_wcsicmp(ext.c_str(), L".lnk") && _wcsicmp(ext.c_str(), L".url")) return ruta;
+
+    const std::wstring base = carpetaPrograma(), carpeta = base + L"accesos\\";
+    if (!_wcsnicmp(ruta.c_str(), carpeta.c_str(), carpeta.size())) return ruta.substr(base.size());
+    CreateDirectoryW(carpeta.c_str(), nullptr);
+    std::wstring nombre = ruta.substr(ruta.rfind(L'\\') + 1); nombre.resize(nombre.size() - 4);
+    for (int i = 1; i < 1000; ++i) {
+        const std::wstring f = L"accesos\\" + nombre + (i > 1 ? L" (" + std::to_wstring(i) + L")" : L"") + ext;
+        if (CopyFileW(ruta.c_str(), (base + f).c_str(), TRUE)) return f;
+        if (GetLastError() != ERROR_FILE_EXISTS) return {};
+    }
+    return {};
 }

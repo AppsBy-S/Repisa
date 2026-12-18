@@ -1,60 +1,90 @@
-// Repisa, fase 1. Un panel de accesos directos anclado al escritorio.
+// Repisa. Paneles de accesos directos anclados al escritorio.
 //
-// Hay dos ventanas:
-//  - Control: oculta. Sobrevive a los reinicios del Explorador y recibe los avisos del sistema.
-//  - Panel: ventana con capas cuyo dueño es Progman (el escritorio). Por eso queda sobre el fondo,
-//    detrás de las demás ventanas y visible con Win+D. Windows la destruye si muere el Explorador;
-//    Control la vuelve a crear al recibir «TaskbarCreated».
+// Ventanas:
+//  - Control: oculta. Sobrevive a los reinicios del Explorador y recibe los avisos del sistema y del editor.
+//  - Un panel y, si la lleva, una sombra por cada panel: ventanas con capas cuyo dueño es Progman (el
+//    escritorio). Por eso quedan sobre el fondo, detrás de las demás y visibles con Win+D. Windows las
+//    destruye si muere el Explorador; Control las vuelve a crear al recibir «TaskbarCreated».
+// El editor es otro proceso (Repisa.exe --editor), para que al cerrarse libere toda su memoria.
 // En reposo no hay temporizadores: los que se usan son de un solo disparo.
 #include "config.h"
+#include "dibujo.h"
 #include "iconos.h"
-#include <windows.h>
+#include "mensajes.h"
 #include <windowsx.h>
-#include <d2d1.h>
-#include <dwrite.h>
 #include <shellapi.h>
 #include <shellscalingapi.h>
 #include <shlobj.h>
-#include <wrl/client.h>
-#pragma comment(lib, "d2d1")
-#pragma comment(lib, "dwrite")
+#include <memory>
 #pragma comment(lib, "shcore")
 #pragma comment(lib, "advapi32")
 using Microsoft::WRL::ComPtr;
 using namespace distribucion;
+using json::Valor;
 
 namespace {
 
-constexpr wchar_t kClaseControl[] = L"RepisaControl", kClasePanel[] = L"RepisaPanel";
+constexpr wchar_t kClaseSombra[] = L"RepisaSombra", kClaseGuia[] = L"RepisaGuia", kClaseAviso[] = L"RepisaAviso";
+constexpr unsigned kAcento = 0x4CC2FF;
 constexpr UINT WM_PAPELERA = WM_APP + 1;
-enum Reloj : UINT_PTR { RelojColocar = 1, RelojRepaso, RelojConectar, RelojPapelera };
-enum Orden : UINT { OrdenEditar = 1, OrdenSalir };
+enum Reloj : UINT_PTR { RelojColocar = 1, RelojRepaso, RelojConectar, RelojPapelera, RelojGuardar, RelojArchivo, RelojAviso };
+enum Orden : UINT { OrdenEditar = 1, OrdenPersonalizar, OrdenNuevo, OrdenEliminar, OrdenSalir, OrdenAbrir, OrdenQuitar };
+
+struct Vivo {
+    Valor json; Panel p;             // lo guardado
+    HWND h = nullptr, sombra = nullptr;
+    Caja caja; Medidas medidas;      // lo que se ve, en píxeles relativos a la pantalla integrada
+    bool reducido = false;
+    std::optional<Caja> base;        // tamaño antes de usar el editor: al bajar un valor, el panel vuelve a él
+    std::vector<Icono> iconos; std::vector<Caja> celdas;
+    int encima = -1; bool raton = false, recibiendo = false;
+    int n() const { return int(p.accesos.size()); }
+};
 
 HINSTANCE g_inst;
-HWND g_control, g_panel;
+HWND g_control, g_aviso, g_guias[2];
 UINT g_barraCreada;
 std::wstring g_ruta, g_exe;
 Config g_cfg;
+std::vector<std::unique_ptr<Vivo>> g_vivos;
 ULONG g_avisoPapelera = 0;
 int g_reintentos = 0;
+bool g_edicion = false, g_pendiente = false;
 
-// Estado en pantalla. `g_caja` va en píxeles relativos a la pantalla integrada.
-Caja g_caja, g_zona;
-POINT g_origen{};
-int g_ppp = 96;
-Medidas g_medidas;
-std::vector<Icono> g_iconos;
-std::vector<Caja> g_celdas;
+bool g_hayPantalla = false;
+Caja g_zona; POINT g_origen{}; int g_ppp = 96;
 
-int g_encima = -1;
-bool g_raton = false, g_edicion = false, g_saliendo = false;
-bool g_arrastre = false; unsigned g_bordes = 0; POINT g_inicio{}; Caja g_cajaInicio;
+// Arrastre en modo edición: de un panel (mover o cambiar tamaño) o de un acceso (reordenar).
+struct { Vivo* v = nullptr; int acceso = -1; unsigned bordes = 0; POINT inicio{}; Caja caja; Valor json; bool movido = false; } g_arr;
 
-ComPtr<ID2D1Factory> g_d2d;
-ComPtr<IDWriteFactory> g_dw;
+Metrica medida(const Vivo& v) { return metrica(v.medidas, g_ppp); }
+void recargarDeDisco(bool avisar);
 
-int cuantos() { return int(g_cfg.panel.accesos.size()); }
-Metrica medida() { return metrica(g_medidas, g_ppp); }
+Vivo* porId(int id) { for (auto& v : g_vivos) if (v->p.id == id) return v.get(); return nullptr; }
+HWND editor() { return FindWindowW(kClaseEditor, nullptr); }
+
+// ---------------------------------------------------------------- Avisos breves
+
+void avisar(const std::wstring& texto) {
+    if (!g_hayPantalla) return;
+    const float e = g_ppp / 96.0f; IDWriteFactory* dw = fabricaTexto();
+    ComPtr<IDWriteTextFormat> f; ComPtr<IDWriteTextLayout> l; DWRITE_TEXT_METRICS m{};
+    if (!dw || FAILED(dw->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 14 * e, L"es-ES", &f)) ||
+        FAILED(dw->CreateTextLayout(texto.c_str(), UINT32(texto.size()), f.Get(), 420 * e, 400 * e, &l)) || FAILED(l->GetMetrics(&m))) return;
+    if (!g_aviso) g_aviso = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST, kClaseAviso, L"", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, g_inst, nullptr);
+    SetWindowTextW(g_aviso, texto.c_str());
+    const float mx = 18 * e, my = 12 * e;
+    const SIZE t{LONG(std::ceil(m.width + 2 * mx)), LONG(std::ceil(m.height + 2 * my))};
+    const POINT pos{g_origen.x + g_zona.x + (g_zona.w - t.cx) / 2, g_origen.y + g_zona.y + g_zona.h - t.cy - px(72, g_ppp)};
+    componer(g_aviso, pos, t, [&](ID2D1RenderTarget* rt) {
+        ComPtr<ID2D1SolidColorBrush> b; if (FAILED(rt->CreateSolidColorBrush(color(0x202328, 0.96), &b))) return;
+        const D2D1_ROUNDED_RECT r{{0.5f, 0.5f, t.cx - 0.5f, t.cy - 0.5f}, 8 * e, 8 * e};
+        rt->FillRoundedRectangle(r, b.Get()); b->SetColor(color(0xFFFFFF, 0.2)); rt->DrawRoundedRectangle(r, b.Get());
+        b->SetColor(color(0xFFFFFF, 1)); rt->DrawTextLayout({mx, my}, l.Get(), b.Get());
+    });
+    ShowWindow(g_aviso, SW_SHOWNOACTIVATE);
+    SetTimer(g_control, RelojAviso, 3500, nullptr);
+}
 
 // ---------------------------------------------------------------- Pantalla integrada
 
@@ -91,154 +121,346 @@ HMONITOR pantallaIntegrada() {
 
 // ---------------------------------------------------------------- Dibujo
 
-D2D1_COLOR_F color(unsigned rgb, double alfa) { return D2D1::ColorF(rgb, float(alfa)); }
-
-void textos(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* pincel, const Metrica& m) {
-    if (!g_medidas.nombres) return;
-    if (!g_dw) DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(g_dw.GetAddressOf()));
-    ComPtr<IDWriteTextFormat> f;
-    const float e = g_ppp / 96.0f;
-    if (!g_dw || FAILED(g_dw->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 12 * e, L"es-ES", &f))) return;
+void textos(const Vivo& v, ID2D1RenderTarget* rt, ID2D1SolidColorBrush* pincel, const Metrica& m) {
+    IDWriteFactory* dw = fabricaTexto(); ComPtr<IDWriteTextFormat> f; const float e = g_ppp / 96.0f;
+    if (!dw || FAILED(dw->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 12 * e, L"es-ES", &f))) return;
     f->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
     f->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, 16 * e, 12.5f * e);
-    ComPtr<IDWriteInlineObject> puntos; g_dw->CreateEllipsisTrimmingSign(f.Get(), &puntos);
-    const DWRITE_TRIMMING corte{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0}; f->SetTrimming(&corte, puntos.Get());
-
-    const auto& p = g_cfg.panel;
+    const auto& p = v.p;
     const double luz = (0.299 * (p.fondo >> 16 & 255) + 0.587 * (p.fondo >> 8 & 255) + 0.114 * (p.fondo & 255)) / 255;
     const bool oscuro = p.opacidad > 0.5 && luz > 0.6;   // texto oscuro sobre paneles claros
-    for (int i = 0; i < cuantos(); ++i) {
-        const auto& t = p.accesos[i].nombre; const auto& c = g_celdas[i];
+    auto escribir = [&](const std::wstring& t, float x, float y, float w, float h, float a) {
         ComPtr<IDWriteTextLayout> l;
-        if (t.empty() || FAILED(g_dw->CreateTextLayout(t.c_str(), UINT32(t.size()), f.Get(), float(c.w), float(kAltoNombre * e), &l))) continue;
-        const float x = float(c.x), y = float(c.y + m.icono + px(kHuecoNombre, g_ppp)), a = g_iconos[i].existe ? 1.0f : 0.5f;
+        if (t.empty() || FAILED(dw->CreateTextLayout(t.c_str(), UINT32(t.size()), f.Get(), w, h, &l))) return;
         if (!oscuro) { pincel->SetColor(color(0, 0.55 * a)); rt->DrawTextLayout({x, y + e}, l.Get(), pincel, D2D1_DRAW_TEXT_OPTIONS_CLIP); }
         pincel->SetColor(oscuro ? color(0x101418, a) : color(0xFFFFFF, a));
         rt->DrawTextLayout({x, y}, l.Get(), pincel, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    };
+    if (!v.n()) {   // panel vacío
+        f->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        escribir(L"Arrastra aquí tus accesos", 6 * e, 0, std::max(1.0f, v.caja.w - 12 * e), float(v.caja.h), 0.9f);
+        return;
+    }
+    if (!v.medidas.nombres) return;
+    ComPtr<IDWriteInlineObject> puntos; dw->CreateEllipsisTrimmingSign(f.Get(), &puntos);
+    const DWRITE_TRIMMING corte{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0}; f->SetTrimming(&corte, puntos.Get());
+    for (int i = 0; i < int(v.celdas.size()); ++i) {
+        const auto& c = v.celdas[i];
+        escribir(p.accesos[i].nombre, float(c.x), float(c.y + m.icono + px(kHuecoNombre, g_ppp)), float(c.w), float(kAltoNombre * e), v.iconos[i].existe ? 1.0f : 0.5f);
     }
 }
 
-void dibujar(ID2D1RenderTarget* rt) {
-    const auto& p = g_cfg.panel; const auto m = medida(); const float e = g_ppp / 96.0f;
-    const float W = float(g_caja.w), H = float(g_caja.h);
+// Botón «×» para quitar un acceso en modo edición.
+Caja botonQuitar(const Vivo& v, int i) {
+    const auto m = medida(v); const auto& c = v.celdas[i]; const int d = px(18, g_ppp);
+    return {c.x + (c.w + m.icono) / 2 - d * 2 / 3, std::max(0, c.y - d / 3), d, d};
+}
+
+void dibujar(const Vivo& v, ID2D1RenderTarget* rt) {
+    const auto& p = v.p; const auto m = medida(v); const float e = g_ppp / 96.0f, W = float(v.caja.w), H = float(v.caja.h);
     ComPtr<ID2D1SolidColorBrush> pincel;
     if (FAILED(rt->CreateSolidColorBrush(color(0, 1), &pincel))) return;
-    const float marco = float(g_medidas.marco) * e, r = std::min({float(g_medidas.radio) * e, W / 2, H / 2});
-    // Con opacidad 0 queda un alfa de 1/255: no se ve, pero Windows sigue enviando los clics.
+    const float marco = float(v.medidas.marco) * e, r = std::min({float(v.medidas.radio) * e, W / 2, H / 2});
+    // Con opacidad 0 queda un alfa de 1/255: no se ve, pero Windows sigue enviando clics y archivos arrastrados.
     pincel->SetColor(color(p.fondo, std::max(p.opacidad, 1.4 / 255)));
     rt->FillRoundedRectangle({{0, 0, W, H}, r, r}, pincel.Get());
-    if (marco > 0) {
+    if (marco > 0 && p.opacidadMarco > 0) {
         pincel->SetColor(color(p.colorMarco, p.opacidadMarco));
         const float k = marco / 2, rk = std::max(0.0f, r - k);
         rt->DrawRoundedRectangle({{k, k, W - k, H - k}, rk, rk}, pincel.Get(), marco);
     }
-    for (int i = 0; i < int(g_celdas.size()); ++i) {
-        const auto& c = g_celdas[i];
-        if (i == g_encima && !g_edicion) {
+    for (int i = 0; i < int(v.celdas.size()); ++i) {
+        const auto& c = v.celdas[i]; const bool llevado = g_arr.v == &v && g_arr.acceso == i;
+        if ((i == v.encima && !g_edicion) || llevado) {
             const float o = std::min(4 * e, float(m.margen));
-            pincel->SetColor(color(0xFFFFFF, 0.16));
+            pincel->SetColor(llevado ? color(kAcento, 0.35) : color(0xFFFFFF, 0.16));
             rt->FillRoundedRectangle({{c.x - o, c.y - o, c.x + c.w + o, c.y + c.h + o}, 6 * e, 6 * e}, pincel.Get());
         }
-        const auto& ic = g_iconos[i]; ComPtr<ID2D1Bitmap> b;
+        const auto& ic = v.iconos[i]; ComPtr<ID2D1Bitmap> b;
         const auto props = D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
         if (ic.lado && SUCCEEDED(rt->CreateBitmap({UINT32(ic.lado), UINT32(ic.lado)}, ic.px.data(), ic.lado * 4, props, &b))) {
             const float x = float(c.x + (c.w - ic.lado) / 2), y = float(c.y);
             rt->DrawBitmap(b.Get(), D2D1::RectF(x, y, x + ic.lado, y + ic.lado), ic.existe ? 1.0f : 0.4f, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
         }
     }
-    if (!g_celdas.empty()) textos(rt, pincel.Get(), m);
+    textos(v, rt, pincel.Get(), m);
     if (g_edicion) {
+        for (int i = 0; i < int(v.celdas.size()); ++i) {
+            const auto q = botonQuitar(v, i); const float cx = q.x + q.w / 2.0f, cy = q.y + q.h / 2.0f, k = q.w * 0.2f;
+            pincel->SetColor(color(0xC42B1C, 1)); rt->FillEllipse({{cx, cy}, q.w / 2.0f, q.h / 2.0f}, pincel.Get());
+            pincel->SetColor(color(0xFFFFFF, 1));
+            rt->DrawLine({cx - k, cy - k}, {cx + k, cy + k}, pincel.Get(), 1.5f * e); rt->DrawLine({cx - k, cy + k}, {cx + k, cy - k}, pincel.Get(), 1.5f * e);
+        }
+    }
+    if (g_edicion || v.recibiendo) {
         ComPtr<ID2D1StrokeStyle> rayas;
-        g_d2d->CreateStrokeStyle(D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT, D2D1_LINE_JOIN_ROUND, 10, D2D1_DASH_STYLE_DASH), nullptr, 0, &rayas);
-        pincel->SetColor(color(0x4CC2FF, 1));
-        const float k = e;
+        fabricaD2D()->CreateStrokeStyle(D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT, D2D1_LINE_JOIN_ROUND, 10, v.recibiendo ? D2D1_DASH_STYLE_SOLID : D2D1_DASH_STYLE_DASH), nullptr, 0, &rayas);
+        pincel->SetColor(color(kAcento, 1));
+        const float k = e, a = 5 * e, mx = W / 2, my = H / 2;
         rt->DrawRoundedRectangle({{k, k, W - k, H - k}, std::max(0.0f, r - k), std::max(0.0f, r - k)}, pincel.Get(), 2 * e, rayas.Get());
-        const float a = 5 * e, mx = W / 2, my = H / 2;
-        for (auto q : {D2D1::Point2F(mx, a), D2D1::Point2F(mx, H - a), D2D1::Point2F(a, my), D2D1::Point2F(W - a, my)})
+        if (g_edicion) for (auto q : {D2D1::Point2F(mx, a), D2D1::Point2F(mx, H - a), D2D1::Point2F(a, my), D2D1::Point2F(W - a, my)})
             rt->FillEllipse({q, 4 * e, 4 * e}, pincel.Get());
     }
 }
 
-void pintar() {
-    if (!g_panel || g_caja.w < 1) return;
-    if (!g_d2d && FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, g_d2d.GetAddressOf()))) return;
-    g_celdas = distribuir(cuantos(), {g_caja.w, g_caja.h}, medida());
-    HDC dc = CreateCompatibleDC(nullptr);
-    BITMAPINFO b{}; b.bmiHeader = {sizeof(BITMAPINFOHEADER), g_caja.w, -g_caja.h, 1, 32, BI_RGB, 0, 0, 0, 0, 0};
-    void* bits = nullptr;
-    if (HBITMAP bmp = CreateDIBSection(dc, &b, DIB_RGB_COLORS, &bits, nullptr, 0)) {
-        HGDIOBJ viejo = SelectObject(dc, bmp);
-        {
-            ComPtr<ID2D1DCRenderTarget> rt;
-            const auto props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96, 96);
-            const RECT r{0, 0, g_caja.w, g_caja.h};
-            if (SUCCEEDED(g_d2d->CreateDCRenderTarget(&props, &rt)) && SUCCEEDED(rt->BindDC(dc, &r))) {
-                rt->BeginDraw(); rt->Clear(D2D1::ColorF(0, 0)); rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-                dibujar(rt.Get());
-                if (SUCCEEDED(rt->EndDraw())) {
-                    POINT pos{g_origen.x + g_caja.x, g_origen.y + g_caja.y}, cero{}; SIZE tam{g_caja.w, g_caja.h};
-                    BLENDFUNCTION f{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-                    UpdateLayeredWindow(g_panel, nullptr, &pos, &tam, dc, &cero, 0, &f, ULW_ALPHA);
-                }
-            }
-        }
-        SelectObject(dc, viejo); DeleteObject(bmp);
+void pintarSombra(Vivo& v) {
+    if (!v.h) return;
+    if (v.p.opacidadSombra <= 0) { if (v.sombra) DestroyWindow(v.sombra); v.sombra = nullptr; return; }
+    if (!v.sombra) {
+        // Ventana aparte y transparente al ratón: así la sombra no tapa los clics del escritorio.
+        v.sombra = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, kClaseSombra, L"", WS_POPUP, 0, 0, 1, 1, GetWindow(v.h, GW_OWNER), nullptr, g_inst, nullptr);
+        SetWindowPos(v.sombra, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | (IsWindowVisible(v.h) ? SWP_SHOWWINDOW : 0));
     }
-    DeleteDC(dc);
+    const double e = g_ppp / 96.0; const LONG x = g_origen.x + v.caja.x, y = g_origen.y + v.caja.y;
+    componerSombra(v.sombra, {x, y, x + v.caja.w, y + v.caja.h}, v.medidas.radio * e, v.p.tamSombra * e, v.p.opacidadSombra);
+}
+
+void pintar(Vivo& v, bool conSombra = false) {
+    if (!v.h || v.caja.w < 1) return;
+    v.celdas = distribuir(v.n(), {v.caja.w, v.caja.h}, medida(v));
+    if (conSombra) pintarSombra(v);
+    componer(v.h, {g_origen.x + v.caja.x, g_origen.y + v.caja.y}, {v.caja.w, v.caja.h}, [&](ID2D1RenderTarget* rt) { dibujar(v, rt); });
+}
+
+// ---------------------------------------------------------------- Datos y guardado
+
+void cargarIconos(Vivo& v) {
+    const int lado = medida(v).icono; std::vector<Icono> viejos = std::move(v.iconos); v.iconos.clear();
+    for (auto& a : v.p.accesos) {
+        auto i = std::find_if(viejos.begin(), viejos.end(), [&](const Icono& k) { return k.lado == lado && k.destino == a.destino; });
+        v.iconos.push_back(i != viejos.end() ? *i : cargarIcono(a.destino, lado));
+    }
+}
+
+void guardarYa() {
+    KillTimer(g_control, RelojGuardar); g_pendiente = false;
+    Valor l = Valor::vacia();
+    for (auto& v : g_vivos) l.lista.push_back(v->json);
+    g_cfg.doc.poner("paneles", std::move(l));
+    switch (guardarConfig(g_cfg, g_ruta)) {
+        case Guardado::Bien: break;
+        case Guardado::Error: avisar(L"No se ha podido guardar config.json."); break;
+        case Guardado::CambiadoFuera: recargarDeDisco(true); break;   // mandan los cambios hechos a mano
+    }
+}
+void guardarPronto() { g_pendiente = true; SetTimer(g_control, RelojGuardar, 400, nullptr); }
+
+// `mostrar` hace que el editor pase a este panel; si no, solo se actualiza si ya lo está mostrando.
+void avisarEditor(const Vivo& v, bool mostrar = false) {
+    HWND e = editor(); if (!e) return;
+    Valor m; m.poner("id", v.p.id); m.poner("mostrar", mostrar); m.poner("panel", v.json);
+    for (auto k : {"abrir_con", "guias", "estilos"}) if (auto x = g_cfg.doc.buscar(k)) m.poner(k, *x);
+    enviar(e, m, 1000);
+}
+
+void ponerCaja(Vivo& v, Caja c) {
+    v.p.caja = c; v.p.ppp = g_ppp;
+    v.json.poner("x", c.x); v.json.poner("y", c.y); v.json.poner("ancho", c.w); v.json.poner("alto", c.h); v.json.poner("ppp", g_ppp);
+}
+
+// Único camino para cambiar el contenido o el aspecto de un panel. El panel crece lo justo;
+// si no cabe en la pantalla, no cambia nada y sale un aviso.
+bool cambiar(Vivo& v, Valor nuevo, bool desdeEditor = false) {
+    Panel p = leerPanel(nuevo);
+    if (g_hayPantalla && (p.accesos.size() != v.p.accesos.size() || !(p.medidas == v.p.medidas))) {
+        if (!desdeEditor) v.base.reset();
+        const Caja pedido = v.base.value_or(v.caja);
+        const auto t = ajustar(int(p.accesos.size()), {pedido.w, pedido.h}, {g_zona.w, g_zona.h}, metrica(p.medidas, g_ppp));
+        if (!t) { avisar(L"No cabe: el panel no puede crecer más en esta pantalla."); return false; }
+        if (desdeEditor) v.base = pedido;
+        v.json = std::move(nuevo); v.p = std::move(p); v.medidas = v.p.medidas; v.reducido = false;
+        v.caja = encajar({pedido.x, pedido.y, t->w, t->h}, g_zona);
+        ponerCaja(v, v.caja);
+    } else {
+        v.json = std::move(nuevo); v.p = std::move(p);
+        if (!v.reducido) v.medidas = v.p.medidas;
+    }
+    v.encima = -1;
+    cargarIconos(v); pintar(v, true); guardarPronto();
+    return true;
+}
+
+Valor* accesosDe(Valor& j) {
+    if (auto l = j.buscar("accesos"); !l || l->tipo != Valor::Lista) j.poner("accesos", Valor::vacia());
+    return j.buscar("accesos");
+}
+
+bool anadir(Vivo& v, const std::vector<Acceso>& nuevos) {
+    Valor j = v.json; auto* l = accesosDe(j);
+    for (auto& a : nuevos) { Valor x; x.poner("nombre", estrecho(a.nombre)); x.poner("destino", estrecho(a.destino)); l->lista.push_back(std::move(x)); }
+    if (!cambiar(v, std::move(j))) return false;
+    avisarEditor(v);
+    return true;
+}
+
+void quitar(Vivo& v, int i) {   // solo lo quita de la lista: ni el original ni la copia propia se borran
+    if (i < 0 || i >= v.n()) return;
+    Valor j = v.json; auto* l = accesosDe(j); l->lista.erase(l->lista.begin() + i);
+    if (cambiar(v, std::move(j))) avisarEditor(v);
 }
 
 // ---------------------------------------------------------------- Colocación
 
-void cargarIconos(bool todos) {
-    const int lado = medida().icono;
-    g_iconos.resize(cuantos());
-    for (int i = 0; i < cuantos(); ++i)
-        if (todos || g_iconos[i].lado != lado) g_iconos[i] = cargarIcono(g_cfg.panel.accesos[i].destino, lado);
+void colocarPanel(Vivo& v) {
+    if (!v.h) return;
+    const auto c = colocar(v.n(), v.p.caja, v.p.ppp, g_ppp, g_zona, v.p.medidas);
+    if (!c) { for (HWND h : {v.h, v.sombra}) if (h) ShowWindow(h, SW_HIDE); return; }
+    if (!(c->caja == v.caja)) v.base.reset();
+    v.caja = c->caja; v.medidas = c->medidas; v.reducido = c->reducido;
+    cargarIconos(v); pintar(v, true);
+    for (HWND h : {v.h, v.sombra}) if (h) SetWindowPos(h, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
 }
 
-void soltarArrastre() { g_arrastre = false; if (g_panel && GetCapture() == g_panel) ReleaseCapture(); }
+void quitarGuias() { for (auto& g : g_guias) if (g) { DestroyWindow(g); g = nullptr; } }
 
-// Calcula dónde va el panel ahora. No cambia lo guardado, así que al volver el monitor,
-// la resolución o la escala de antes, el panel vuelve exactamente a su sitio.
-void colocarPanel() {
-    if (!g_panel) return;
+void soltarArrastre() {
+    HWND h = g_arr.v ? g_arr.v->h : nullptr;
+    g_arr.v = nullptr; g_arr.acceso = -1; quitarGuias();
+    if (h && GetCapture() == h) ReleaseCapture();
+}
+
+// Calcula dónde va cada panel ahora. No cambia lo guardado, así que al volver el monitor,
+// la resolución o la escala de antes, todo vuelve exactamente a su sitio.
+void colocarTodo() {
     soltarArrastre();
-    MONITORINFO mi{sizeof mi}; UINT px_ = 96, py_ = 96;
+    MONITORINFO mi{sizeof mi}; UINT x = 96, y = 96;
     const HMONITOR mon = pantallaIntegrada();
-    if (!mon || !GetMonitorInfoW(mon, &mi)) { ShowWindow(g_panel, SW_HIDE); return; }
-    GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &px_, &py_);
-    g_ppp = int(px_);
-    g_origen = {mi.rcMonitor.left, mi.rcMonitor.top};
+    g_hayPantalla = mon && GetMonitorInfoW(mon, &mi);
+    if (!g_hayPantalla) { for (auto& v : g_vivos) for (HWND h : {v->h, v->sombra}) if (h) ShowWindow(h, SW_HIDE); return; }
+    GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &x, &y);
+    g_ppp = int(x); g_origen = {mi.rcMonitor.left, mi.rcMonitor.top};
     g_zona = {mi.rcWork.left - g_origen.x, mi.rcWork.top - g_origen.y, mi.rcWork.right - mi.rcWork.left, mi.rcWork.bottom - mi.rcWork.top};
-    const auto c = colocar(cuantos(), g_cfg.panel.caja, g_cfg.panel.ppp, g_ppp, g_zona, g_cfg.panel.medidas);
-    if (!c) { ShowWindow(g_panel, SW_HIDE); return; }
-    g_caja = c->caja; g_medidas = c->medidas;
-    cargarIconos(false);
-    pintar();
-    SetWindowPos(g_panel, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    for (auto& v : g_vivos) colocarPanel(*v);
+}
+
+// ---------------------------------------------------------------- Arrastrar y soltar desde fuera
+
+class Destino : public IDropTarget {
+public:
+    explicit Destino(int id) : id_(id) {}
+    STDMETHODIMP QueryInterface(REFIID i, void** p) override {
+        if (i != IID_IUnknown && i != IID_IDropTarget) { *p = nullptr; return E_NOINTERFACE; }
+        *p = static_cast<IDropTarget*>(this); AddRef(); return S_OK;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return ++n_; }
+    STDMETHODIMP_(ULONG) Release() override { const ULONG n = --n_; if (!n) delete this; return n; }
+
+    STDMETHODIMP DragEnter(IDataObject* d, DWORD, POINTL p, DWORD* e) override {
+        vale_ = tiene(d, CF_HDROP) || tiene(d, formato(CFSTR_SHELLIDLIST)) || tiene(d, formato(CFSTR_INETURLW));
+        *e = efecto(*e);
+        Vivo* v = porId(id_);
+        if (v && SUCCEEDED(CoCreateInstance(CLSID_DragDropHelper, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&ayuda_)))) { POINT q{p.x, p.y}; ayuda_->DragEnter(v->h, d, &q, *e); }
+        if (v && *e) { v->recibiendo = true; pintar(*v); }
+        return S_OK;
+    }
+    STDMETHODIMP DragOver(DWORD, POINTL p, DWORD* e) override { *e = efecto(*e); if (ayuda_) { POINT q{p.x, p.y}; ayuda_->DragOver(&q, *e); } return S_OK; }
+    STDMETHODIMP DragLeave() override { if (ayuda_) ayuda_->DragLeave(); fin(); return S_OK; }
+    STDMETHODIMP Drop(IDataObject* d, DWORD, POINTL p, DWORD* e) override {
+        *e = efecto(*e);
+        if (ayuda_) { POINT q{p.x, p.y}; ayuda_->Drop(d, &q, *e); }
+        fin();
+        if (!*e) return S_OK;
+        std::vector<Acceso> a; const bool leido = leer(d, a); Vivo* v = porId(id_);
+        if (!leido || a.empty()) { avisar(L"No se ha podido añadir ese elemento."); *e = DROPEFFECT_NONE; }
+        else if (!v || !anadir(*v, a)) *e = DROPEFFECT_NONE;
+        return S_OK;
+    }
+private:
+    int id_; ULONG n_ = 1; bool vale_ = false; ComPtr<IDropTargetHelper> ayuda_;
+    void fin() { ayuda_.Reset(); if (Vivo* v = porId(id_); v && v->recibiendo) { v->recibiendo = false; pintar(*v); } }
+    // Nunca «mover»: el original se queda donde está.
+    DWORD efecto(DWORD permitidos) const { return !vale_ ? DROPEFFECT_NONE : permitidos & DROPEFFECT_LINK ? DROPEFFECT_LINK : permitidos & DROPEFFECT_COPY; }
+    static CLIPFORMAT formato(const wchar_t* n) { return CLIPFORMAT(RegisterClipboardFormatW(n)); }
+    static bool tiene(IDataObject* d, CLIPFORMAT f) { FORMATETC e{f, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL}; return d->QueryGetData(&e) == S_OK; }
+    template <class F> static void con(IDataObject* d, CLIPFORMAT f, F&& uso) {
+        FORMATETC e{f, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL}; STGMEDIUM m{};
+        if (FAILED(d->GetData(&e, &m))) return;
+        if (const void* p = GlobalLock(m.hGlobal)) { uso(p, GlobalSize(m.hGlobal)); GlobalUnlock(m.hGlobal); }
+        ReleaseStgMedium(&m);
+    }
+    static bool leer(IDataObject* d, std::vector<Acceso>& a) {
+        if (!tiene(d, CF_HDROP) && tiene(d, formato(CFSTR_INETURLW))) {   // enlace arrastrado desde un navegador
+            std::wstring url, nombre;
+            con(d, formato(CFSTR_INETURLW), [&](const void* p, size_t n) { auto s = static_cast<const wchar_t*>(p); url.assign(s, wcsnlen(s, n / 2)); });
+            con(d, formato(CFSTR_FILEDESCRIPTORW), [&](const void* p, size_t n) {
+                auto g = static_cast<const FILEGROUPDESCRIPTORW*>(p);
+                if (n >= sizeof *g && g->cItems) nombre.assign(g->fgd[0].cFileName, wcsnlen(g->fgd[0].cFileName, MAX_PATH));
+            });
+            if (!esWeb(url)) return false;
+            nombre = nombreBonito(nombre);
+            if (nombre.empty()) { nombre = url.substr(url.find(L"//") + 2); nombre = nombre.substr(0, nombre.find(L'/')); }
+            a.push_back({nombre, url});
+            return true;
+        }
+        ComPtr<IShellItemArray> l; DWORD n = 0;
+        if (FAILED(SHCreateShellItemArrayFromDataObject(d, IID_PPV_ARGS(&l))) || FAILED(l->GetCount(&n)) || n > 200) return false;
+        for (DWORD i = 0; i < n; ++i) {
+            ComPtr<IShellItem> s; PWSTR ruta = nullptr, nombre = nullptr;
+            if (FAILED(l->GetItemAt(i, &s))) continue;
+            if (SUCCEEDED(s->GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING, &ruta)) && SUCCEEDED(s->GetDisplayName(SIGDN_NORMALDISPLAY, &nombre)))
+                if (auto k = importarDestino(ruta); !k.empty()) a.push_back({nombreBonito(nombre), k});
+            CoTaskMemFree(ruta); CoTaskMemFree(nombre);
+        }
+        return true;
+    }
+};
+
+// ---------------------------------------------------------------- Crear, recargar y conectar
+
+void crearVentana(Vivo& v, HWND escritorio) {
+    v.h = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, kClasePanel, (L"Repisa " + std::to_wstring(v.p.id)).c_str(), WS_POPUP, 0, 0, 1, 1, escritorio, nullptr, g_inst, &v);
+    if (!v.h) return;
+    auto* d = new Destino(v.p.id); RegisterDragDrop(v.h, d); d->Release();
+}
+
+void cerrarVentanas(Vivo& v) {
+    if (g_arr.v == &v) soltarArrastre();
+    if (v.sombra) DestroyWindow(v.sombra);
+    if (v.h) DestroyWindow(v.h);
 }
 
 void conectar() {
-    HWND escritorio = FindWindowW(L"Progman", nullptr);
-    if (!escritorio) {   // el Explorador aún está arrancando: unos pocos reintentos y, después, a esperar su aviso
+    HWND escritorio = FindWindowW(L"Progman", nullptr); bool bien = escritorio != nullptr;
+    if (bien) for (auto& v : g_vivos) {
+        if (v->h && GetWindow(v->h, GW_OWNER) != escritorio) cerrarVentanas(*v);
+        if (!v->h) crearVentana(*v, escritorio);
+        bien = bien && v->h;
+    }
+    if (!bien) {   // el Explorador aún está arrancando: unos pocos reintentos y, después, a esperar su aviso
         if (g_reintentos++ < 60) SetTimer(g_control, RelojConectar, 500, nullptr);
         return;
     }
     g_reintentos = 0;
-    if (g_panel && GetWindow(g_panel, GW_OWNER) != escritorio) DestroyWindow(g_panel);
-    if (!g_panel) {
-        g_panel = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, kClasePanel, L"Repisa", WS_POPUP, 0, 0, 1, 1, escritorio, nullptr, g_inst, nullptr);
-        if (!g_panel) { if (g_reintentos++ < 60) SetTimer(g_control, RelojConectar, 500, nullptr); return; }
-    }
     if (g_avisoPapelera) SHChangeNotifyDeregister(g_avisoPapelera);
-    g_avisoPapelera = 0;
-    PIDLIST_ABSOLUTE id = nullptr;
+    g_avisoPapelera = 0; PIDLIST_ABSOLUTE id = nullptr;
     if (SUCCEEDED(SHGetKnownFolderIDList(FOLDERID_RecycleBinFolder, 0, nullptr, &id))) {
         SHChangeNotifyEntry en{id, TRUE};
         g_avisoPapelera = SHChangeNotifyRegister(g_control, SHCNRF_ShellLevel | SHCNRF_NewDelivery, SHCNE_CREATE | SHCNE_DELETE | SHCNE_MKDIR | SHCNE_RMDIR | SHCNE_UPDATEDIR | SHCNE_UPDATEITEM | SHCNE_UPDATEIMAGE, WM_PAPELERA, 1, &en);
         CoTaskMemFree(id);
     }
-    colocarPanel();
+    colocarTodo();
+}
+
+void poblar() {
+    for (auto& v : g_vivos) cerrarVentanas(*v);
+    g_vivos.clear();
+    for (auto& j : g_cfg.doc.buscar("paneles")->lista) { auto v = std::make_unique<Vivo>(); v->json = j; v->p = leerPanel(j); g_vivos.push_back(std::move(v)); }
+}
+
+// Alguien ha cambiado config.json con otro programa: se aplica al momento.
+void recargarDeDisco(bool perdido) {
+    Config n;
+    switch (releer(g_ruta, g_cfg.enDisco, n)) {
+        case Lectura::SinCambios: return;
+        case Lectura::Danada: avisar(L"config.json tiene un error. Sigo con los ajustes anteriores."); return;
+        case Lectura::Nueva: break;
+    }
+    perdido = perdido || g_pendiente;
+    KillTimer(g_control, RelojGuardar); g_pendiente = false;
+    soltarArrastre();
+    g_cfg = std::move(n); poblar(); conectar();
+    if (perdido) avisar(L"config.json ha cambiado fuera de Repisa. He cargado esa versión.");
+    for (auto& v : g_vivos) avisarEditor(*v);
 }
 
 void programarColocacion() {
@@ -248,28 +470,75 @@ void programarColocacion() {
 
 // ---------------------------------------------------------------- Acciones
 
-void abrir(int i) {
-    if (i < 0 || i >= cuantos()) return;
-    // Otro proceso breve hace la apertura: así las extensiones del sistema no se quedan en nuestra memoria
-    // y una apertura lenta nunca bloquea el panel ni el escritorio.
-    std::wstring d = g_cfg.panel.accesos[i].destino;
-    if (d.ends_with(L'\\')) d += L'\\';
-    std::wstring orden = L"\"" + g_exe + L"\" --abrir \"" + d + L"\"";
+void lanzar(const std::wstring& opciones) {
+    std::wstring orden = L"\"" + g_exe + L"\" " + opciones;
     STARTUPINFOW si{sizeof si}; PROCESS_INFORMATION pi{};
-    if (!CreateProcessW(g_exe.c_str(), orden.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) return;
+    if (!CreateProcessW(g_exe.c_str(), orden.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) { avisar(L"No se ha podido abrir."); return; }
     AllowSetForegroundWindow(pi.dwProcessId);
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
 }
 
-void ponerEdicion(bool si) {
-    soltarArrastre();
-    g_edicion = si; g_encima = -1;
-    pintar();
+// Otro proceso breve hace la apertura: así las extensiones del sistema no se quedan en nuestra memoria
+// y una apertura lenta nunca bloquea el panel ni el escritorio.
+void abrir(const Vivo& v, int i) {
+    if (i < 0 || i >= v.n()) return;
+    std::wstring d = v.p.accesos[i].destino;
+    if (d.ends_with(L'\\')) d += L'\\';
+    lanzar(L"--abrir \"" + d + L"\"");
 }
 
-void menu(POINT p) {
-    HMENU m = CreatePopupMenu();
+void ponerEdicion(bool si) {
+    soltarArrastre(); g_edicion = si;
+    for (auto& v : g_vivos) { v->encima = -1; pintar(*v); }
+}
+
+void personalizar(const Vivo& v) {
+    if (HWND e = editor()) { avisarEditor(v, true); if (IsIconic(e)) ShowWindow(e, SW_RESTORE); SetForegroundWindow(e); }
+    else lanzar(L"--editor " + std::to_wstring(v.p.id));
+}
+
+void nuevoPanel(const Vivo& modelo) {
+    Valor j; int id = 1;
+    for (auto& v : g_vivos) id = std::max(id, v->p.id + 1);
+    for (auto k : kClavesEstilo) if (auto x = modelo.json.buscar(k)) j.poner(k, *x);
+    j.poner("id", id); j.poner("accesos", Valor::vacia());
+    auto v = std::make_unique<Vivo>(); v->json = std::move(j); v->p = leerPanel(v->json);
+    const auto m = metrica(v->p.medidas, g_ppp);
+    Caja c{0, 0, std::min(g_zona.w, anchoPara(2, m)), std::min(g_zona.h, altoPara(1, m))};
+    const int s = px(20, g_ppp); bool libre = false;
+    for (int y = g_zona.y + s; !libre && y + c.h <= g_zona.y + g_zona.h; y += s) for (int x = g_zona.x + s; !libre && x + c.w <= g_zona.x + g_zona.w; x += s) {
+        libre = std::none_of(g_vivos.begin(), g_vivos.end(), [&](auto& o) { return tocan({x - s / 2, y - s / 2, c.w + s, c.h + s}, o->caja); });
+        if (libre) { c.x = x; c.y = y; }
+    }
+    if (!libre) { c.x = modelo.caja.x + s; c.y = modelo.caja.y + s; }
+    ponerCaja(*v, encajar(c, g_zona));
+    g_vivos.push_back(std::move(v));
+    g_edicion = true; conectar(); guardarYa();
+}
+
+void eliminarPanel(int id) {
+    if (MessageBoxW(g_control, L"¿Eliminar este panel?\n\nSe pierde el panel con su lista de accesos. Los programas y archivos originales no se tocan.", L"Repisa", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND) != IDYES) return;
+    Vivo* v = porId(id);   // puede haber cambiado mientras se preguntaba
+    if (!v || g_vivos.size() < 2) return;
+    cerrarVentanas(*v);
+    std::erase_if(g_vivos, [&](auto& x) { return x.get() == v; });
+    guardarYa();
+    if (HWND e = editor()) PostMessageW(e, WM_CLOSE, 0, 0);
+}
+
+void menu(Vivo& v, POINT p, int acceso) {
+    const int id = v.p.id; HMENU m = CreatePopupMenu();
+    const std::wstring nombre = acceso >= 0 ? v.p.accesos[acceso].nombre : L""; std::wstring visible;
+    for (wchar_t c : nombre) { visible += c; if (c == L'&') visible += c; }
+    if (acceso >= 0) {
+        if (g_edicion) AppendMenuW(m, MF_STRING, OrdenQuitar, (L"Quitar «" + visible + L"»").c_str());
+        else AppendMenuW(m, MF_STRING, OrdenAbrir, (L"Abrir «" + visible + L"»").c_str());
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    }
     AppendMenuW(m, MF_STRING, OrdenEditar, g_edicion ? L"Terminar edición" : L"Modo edición");
+    AppendMenuW(m, MF_STRING, OrdenPersonalizar, L"Personalizar…");
+    AppendMenuW(m, MF_STRING, OrdenNuevo, L"Nuevo panel");
+    AppendMenuW(m, g_vivos.size() > 1 ? MF_STRING : MF_STRING | MF_GRAYED, OrdenEliminar, L"Eliminar panel…");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, OrdenSalir, L"Salir");
     HWND antes = GetForegroundWindow();
@@ -277,45 +546,171 @@ void menu(POINT p) {
     const UINT o = TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, g_control, nullptr);
     DestroyMenu(m);
     if (antes && GetForegroundWindow() == g_control) SetForegroundWindow(antes);
-    if (o == OrdenEditar) ponerEdicion(!g_edicion);
-    else if (o == OrdenSalir) DestroyWindow(g_control);
+    if (o == OrdenSalir) { DestroyWindow(g_control); return; }
+    Vivo* w = porId(id);   // los paneles pueden haberse recargado con el menú abierto
+    if (!w) return;
+    const bool mismo = acceso >= 0 && acceso < w->n() && w->p.accesos[acceso].nombre == nombre;
+    switch (o) {
+        case OrdenEditar: ponerEdicion(!g_edicion); break;
+        case OrdenPersonalizar: personalizar(*w); break;
+        case OrdenNuevo: if (g_hayPantalla) nuevoPanel(*w); break;
+        case OrdenEliminar: eliminarPanel(id); break;
+        case OrdenAbrir: if (mismo) abrir(*w, acceso); break;
+        case OrdenQuitar: if (mismo) quitar(*w, acceso); break;
+    }
 }
 
-int accesoEn(POINT p) {
-    for (int i = 0; i < int(g_celdas.size()); ++i) {
-        const auto& c = g_celdas[i];
-        if (p.x >= c.x && p.y >= c.y && p.x < c.x + c.w && p.y < c.y + c.h) return i;
+// Peticiones del editor. Devuelve si se aceptan; si no, el editor recibe el estado real para corregirse.
+bool peticion(const Valor& m) {
+    const Valor *o = m.buscar("orden"), *i = m.buscar("id");
+    if (!o || o->tipo != Valor::Texto) return false;
+    Vivo* v = i && i->tipo == Valor::Numero ? porId(int(i->numero)) : nullptr;
+    if (o->texto == "leer") {
+        for (auto& w : g_vivos) w->base.reset();
+        avisarEditor(v ? *v : *g_vivos.front(), true); return true;
     }
+    if (o->texto == "panel" && v) {
+        const Valor* c = m.buscar("panel"); if (!c || c->tipo != Valor::Objeto) return false;
+        Valor j = v->json;
+        for (auto& [k, x] : c->objeto) if (k == "accesos" || std::find(std::begin(kClavesEstilo), std::end(kClavesEstilo), k) != std::end(kClavesEstilo)) j.poner(k, x);
+        if (cambiar(*v, std::move(j), true)) return true;
+        avisarEditor(*v); return false;
+    }
+    if (o->texto == "todos") {
+        const Valor* e = m.buscar("estilo"); if (!e) return false;
+        bool todos = true;
+        for (auto& w : g_vivos) {
+            Valor j = w->json;
+            for (auto k : kClavesEstilo) if (auto x = e->buscar(k)) j.poner(k, *x);
+            todos = cambiar(*w, std::move(j), true) && todos;
+        }
+        if (v) avisarEditor(*v);
+        return todos;
+    }
+    if (o->texto == "raiz") {
+        for (auto k : {"abrir_con", "guias", "estilos"}) if (auto x = m.buscar(k)) g_cfg.doc.poner(k, *x);
+        leerGeneral(g_cfg); guardarPronto(); return true;
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------- Ratón
+
+bool dentro(const Caja& c, POINT p) { return p.x >= c.x && p.y >= c.y && p.x < c.x + c.w && p.y < c.y + c.h; }
+
+int accesoEn(const Vivo& v, POINT p) {
+    for (int i = 0; i < int(v.celdas.size()); ++i) if (dentro(v.celdas[i], p)) return i;
+    return -1;
+}
+int iconoEn(const Vivo& v, POINT p) {
+    const int i = accesoEn(v, p); const auto m = medida(v);
+    return i >= 0 && dentro({v.celdas[i].x + (v.celdas[i].w - m.icono) / 2, v.celdas[i].y, m.icono, m.icono}, p) ? i : -1;
+}
+int quitarEn(const Vivo& v, POINT p) {
+    for (int i = 0; i < int(v.celdas.size()); ++i) if (dentro(botonQuitar(v, i), p)) return i;
     return -1;
 }
 
-unsigned bordesEn(POINT p) {
+unsigned bordesEn(const Vivo& v, POINT p) {
     const int lado = px(10, g_ppp), esq = px(20, g_ppp); unsigned b = 0;
-    if (p.x < lado) b |= Izq; else if (p.x >= g_caja.w - lado) b |= Der;
-    if (p.y < lado) b |= Arriba; else if (p.y >= g_caja.h - lado) b |= Abajo;
-    if ((b & (Arriba | Abajo)) && !(b & (Izq | Der))) { if (p.x < esq) b |= Izq; else if (p.x >= g_caja.w - esq) b |= Der; }
-    else if ((b & (Izq | Der)) && !(b & (Arriba | Abajo))) { if (p.y < esq) b |= Arriba; else if (p.y >= g_caja.h - esq) b |= Abajo; }
+    if (p.x < lado) b |= Izq; else if (p.x >= v.caja.w - lado) b |= Der;
+    if (p.y < lado) b |= Arriba; else if (p.y >= v.caja.h - lado) b |= Abajo;
+    if ((b & (Arriba | Abajo)) && !(b & (Izq | Der))) { if (p.x < esq) b |= Izq; else if (p.x >= v.caja.w - esq) b |= Der; }
+    else if ((b & (Izq | Der)) && !(b & (Arriba | Abajo))) { if (p.y < esq) b |= Arriba; else if (p.y >= v.caja.h - esq) b |= Abajo; }
     return b;
 }
 
-LPCWSTR cursorDe(unsigned b) {
+LPCWSTR cursorEn(const Vivo& v, POINT p) {
+    if (!g_edicion) return IDC_ARROW;
+    unsigned b = g_arr.bordes;
+    if (g_arr.v) { if (g_arr.acceso >= 0) return IDC_HAND; }
+    else { if (quitarEn(v, p) >= 0) return IDC_ARROW; b = bordesEn(v, p); if (!b && iconoEn(v, p) >= 0) return IDC_HAND; }
     if (!b) return IDC_SIZEALL;
     if (b == (Izq | Arriba) || b == (Der | Abajo)) return IDC_SIZENWSE;
     if (b == (Der | Arriba) || b == (Izq | Abajo)) return IDC_SIZENESW;
     return (b & (Izq | Der)) ? IDC_SIZEWE : IDC_SIZENS;
 }
 
+void guia(int cual, std::optional<int> en) {
+    HWND& g = g_guias[cual];
+    if (!en) { if (g) ShowWindow(g, SW_HIDE); return; }
+    if (!g) {
+        g = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST, kClaseGuia, L"", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, g_inst, nullptr);
+        SetLayeredWindowAttributes(g, 0, 200, LWA_ALPHA);
+    }
+    const int x = g_origen.x + (cual ? g_zona.x : std::min(*en, g_zona.x + g_zona.w - 1)), y = g_origen.y + (cual ? std::min(*en, g_zona.y + g_zona.h - 1) : g_zona.y);
+    SetWindowPos(g, HWND_TOPMOST, x, y, cual ? g_zona.w : 1, cual ? 1 : g_zona.h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+}
+
+void empezarArrastre(Vivo& v, POINT p) {
+    if (const int q = quitarEn(v, p); q >= 0) { quitar(v, q); return; }
+    g_arr.v = &v; g_arr.bordes = bordesEn(v, p); g_arr.acceso = g_arr.bordes ? -1 : iconoEn(v, p);
+    g_arr.inicio = p; ClientToScreen(v.h, &g_arr.inicio);
+    g_arr.caja = v.caja; g_arr.json = v.json; g_arr.movido = false;
+    SetCapture(v.h);
+    if (g_arr.acceso >= 0) pintar(v);
+}
+
+void seguirArrastre(Vivo& v, POINT p) {
+    if (g_arr.acceso >= 0) {   // reordenar: el icono ocupa el sitio por el que pasa
+        const int i = accesoEn(v, p);
+        if (i < 0 || i == g_arr.acceso) return;
+        auto mover = [&](auto& l) { auto a = l.begin() + g_arr.acceso, b = l.begin() + i; if (a < b) std::rotate(a, a + 1, b + 1); else std::rotate(b, a, a + 1); };
+        mover(accesosDe(v.json)->lista); mover(v.p.accesos); mover(v.iconos);
+        g_arr.acceso = i; g_arr.movido = true; pintar(v);
+        return;
+    }
+    POINT s = p; ClientToScreen(v.h, &s);
+    int dx = s.x - g_arr.inicio.x, dy = s.y - g_arr.inicio.y;
+    auto calcular = [&] {
+        if (g_arr.bordes) return redimensionar(v.n(), g_arr.caja, g_arr.bordes, dx, dy, g_zona, medida(v));
+        return encajar({g_arr.caja.x + dx, g_arr.caja.y + dy, g_arr.caja.w, g_arr.caja.h}, g_zona);
+    };
+    Caja c = calcular();
+    if (g_cfg.guias && GetKeyState(VK_MENU) >= 0) {   // con Alt pulsado no se alinea
+        std::vector<Caja> otros; for (auto& o : g_vivos) if (o.get() != &v) otros.push_back(o->caja);
+        const Iman k = alinear(c, otros, g_zona, px(6, g_ppp), g_arr.bordes);
+        dx = ((g_arr.bordes & Der) ? c.w - g_arr.caja.w : c.x - g_arr.caja.x) + k.dx;
+        dy = ((g_arr.bordes & Abajo) ? c.h - g_arr.caja.h : c.y - g_arr.caja.y) + k.dy;
+        c = calcular();
+        auto toca = [](std::optional<int> l, int a, int t) { return l && (*l == a || *l == a + t || *l == a + t / 2) ? l : std::nullopt; };
+        guia(0, toca(k.lineaX, c.x, c.w)); guia(1, toca(k.lineaY, c.y, c.h));
+    } else quitarGuias();
+    if (c == v.caja) return;
+    const bool soloMover = c.w == v.caja.w && c.h == v.caja.h; const int mx = c.x - v.caja.x, my = c.y - v.caja.y;
+    v.caja = c; g_arr.movido = true;
+    if (!soloMover) { pintar(v, true); return; }
+    for (HWND h : {v.h, v.sombra}) if (h) { RECT r; GetWindowRect(h, &r); SetWindowPos(h, nullptr, r.left + mx, r.top + my, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE); }
+}
+
 void terminarArrastre() {
-    if (!g_arrastre) return;
+    Vivo* v = g_arr.v; if (!v) return;
+    const int acceso = g_arr.acceso; const bool movido = g_arr.movido; Valor antes = std::move(g_arr.json);
     soltarArrastre();
-    if (g_caja == g_cajaInicio) return;
-    g_cfg.panel.caja = g_caja; g_cfg.panel.ppp = g_ppp;
-    if (!guardarCaja(g_cfg, g_ruta)) MessageBoxW(g_control, L"No se ha podido guardar la posición en config.json.", L"Repisa", MB_ICONWARNING);
+    if (acceso >= 0) {
+        POINT s; GetCursorPos(&s); HWND h = WindowFromPoint(s); Vivo* otro = nullptr;
+        for (auto& o : g_vivos) if (o->h == h && o.get() != v) otro = o.get();
+        if (otro) {   // soltado sobre otro panel: pasa allí, si cabe
+            Valor x = accesosDe(v->json)->lista[acceso], j = otro->json; accesosDe(j)->lista.push_back(x);
+            if (cambiar(*otro, std::move(j))) { avisarEditor(*otro); quitar(*v, acceso); }
+            else { v->json = std::move(antes); v->p = leerPanel(v->json); cargarIconos(*v); pintar(*v); }
+            guardarYa(); return;
+        }
+        pintar(*v);
+        if (movido) { avisarEditor(*v); guardarYa(); }
+        return;
+    }
+    if (!movido || v->caja == g_arr.caja) return;
+    v->base.reset(); ponerCaja(*v, v->caja);
+    guardarYa();
 }
 
 // ---------------------------------------------------------------- Ventanas
 
 LRESULT CALLBACK procPanel(HWND h, UINT msg, WPARAM w, LPARAM l) {
+    if (msg == WM_NCCREATE) SetWindowLongPtrW(h, GWLP_USERDATA, LONG_PTR(reinterpret_cast<CREATESTRUCTW*>(l)->lpCreateParams));
+    auto* v = reinterpret_cast<Vivo*>(GetWindowLongPtrW(h, GWLP_USERDATA));
+    if (!v) return DefWindowProcW(h, msg, w, l);
     const POINT p{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
     switch (msg) {
         case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
@@ -324,117 +719,130 @@ LRESULT CALLBACK procPanel(HWND h, UINT msg, WPARAM w, LPARAM l) {
             if (!(q->flags & SWP_NOZORDER)) q->hwndInsertAfter = HWND_BOTTOM;
             return 0;
         }
-        case WM_SETCURSOR: {
-            POINT c; GetCursorPos(&c); ScreenToClient(h, &c);
-            SetCursor(LoadCursorW(nullptr, g_edicion ? cursorDe(g_arrastre ? g_bordes : bordesEn(c)) : IDC_ARROW));
-            return TRUE;
-        }
+        case WM_SETCURSOR: { POINT c; GetCursorPos(&c); ScreenToClient(h, &c); SetCursor(LoadCursorW(nullptr, cursorEn(*v, c))); return TRUE; }
         case WM_MOUSEMOVE: {
-            if (!g_raton) { TRACKMOUSEEVENT t{sizeof t, TME_LEAVE, h, 0}; g_raton = TrackMouseEvent(&t); }
-            if (g_arrastre && !(w & MK_LBUTTON)) terminarArrastre();   // se soltó el botón sin que llegara el aviso
-            if (g_arrastre) {
-                POINT s = p; ClientToScreen(h, &s);
-                const int dx = s.x - g_inicio.x, dy = s.y - g_inicio.y;
-                Caja c = g_cajaInicio;
-                if (g_bordes) c = redimensionar(cuantos(), c, g_bordes, dx, dy, g_zona, medida());
-                else { c.x += dx; c.y += dy; c = encajar(c, g_zona); }
-                if (c == g_caja) return 0;
-                const bool soloMover = c.w == g_caja.w && c.h == g_caja.h;
-                g_caja = c;
-                if (soloMover) SetWindowPos(h, nullptr, g_origen.x + c.x, g_origen.y + c.y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-                else pintar();
-                return 0;
-            }
-            if (const int i = g_edicion ? -1 : accesoEn(p); i != g_encima) { g_encima = i; pintar(); }
+            if (!v->raton) { TRACKMOUSEEVENT t{sizeof t, TME_LEAVE, h, 0}; v->raton = TrackMouseEvent(&t); }
+            if (g_arr.v && !(w & MK_LBUTTON)) { terminarArrastre(); return 0; }   // se soltó el botón sin que llegara el aviso
+            if (g_arr.v) { seguirArrastre(*g_arr.v, p); return 0; }
+            if (const int i = g_edicion ? -1 : accesoEn(*v, p); i != v->encima) { v->encima = i; pintar(*v); }
             return 0;
         }
         case WM_MOUSELEAVE:
-            g_raton = false;
-            if (g_encima != -1) { g_encima = -1; pintar(); }
+            v->raton = false;
+            if (v->encima != -1) { v->encima = -1; pintar(*v); }
             return 0;
-        case WM_LBUTTONDOWN:
-            if (g_edicion) {
-                g_inicio = p; ClientToScreen(h, &g_inicio);
-                g_cajaInicio = g_caja; g_bordes = bordesEn(p); g_arrastre = true;
-                SetCapture(h);
-            }
-            return 0;
+        case WM_LBUTTONDOWN: if (g_edicion) empezarArrastre(*v, p); return 0;
         case WM_LBUTTONUP:
-            if (g_arrastre) terminarArrastre();
-            else if (!g_edicion && g_cfg.unClic) abrir(accesoEn(p));
+            if (g_arr.v) terminarArrastre();
+            else if (!g_edicion && g_cfg.unClic) abrir(*v, accesoEn(*v, p));
             return 0;
         case WM_LBUTTONDBLCLK:
-            if (!g_edicion && !g_cfg.unClic) abrir(accesoEn(p));
+            if (g_edicion) empezarArrastre(*v, p);
+            else if (!g_cfg.unClic) abrir(*v, accesoEn(*v, p));
             return 0;
         case WM_CAPTURECHANGED: terminarArrastre(); return 0;
-        case WM_RBUTTONUP: { POINT s = p; ClientToScreen(h, &s); terminarArrastre(); menu(s); return 0; }
+        case WM_RBUTTONUP: { POINT s = p; ClientToScreen(h, &s); const int i = accesoEn(*v, p); if (g_arr.v) { terminarArrastre(); return 0; } menu(*v, s, i); return 0; }
         case WM_DPICHANGED: programarColocacion(); return 0;
         case WM_CLOSE: return 0;   // solo se sale desde el menú
-        case WM_NCDESTROY:
-            if (g_panel == h) g_panel = nullptr;
-            g_arrastre = g_edicion = g_raton = false; g_encima = -1;
-            break;
+        case WM_DESTROY: RevokeDragDrop(h); if (g_arr.v == v) soltarArrastre(); return 0;
+        case WM_NCDESTROY: v->h = nullptr; v->raton = v->recibiendo = false; v->encima = -1; SetWindowLongPtrW(h, GWLP_USERDATA, 0); break;
     }
+    return DefWindowProcW(h, msg, w, l);
+}
+
+LRESULT CALLBACK procSombra(HWND h, UINT msg, WPARAM w, LPARAM l) {
+    if (msg == WM_WINDOWPOSCHANGING) { auto* q = reinterpret_cast<WINDOWPOS*>(l); if (!(q->flags & SWP_NOZORDER)) q->hwndInsertAfter = HWND_BOTTOM; return 0; }
+    if (msg == WM_CLOSE) return 0;
+    if (msg == WM_NCDESTROY) for (auto& v : g_vivos) if (v->sombra == h) v->sombra = nullptr;
     return DefWindowProcW(h, msg, w, l);
 }
 
 LRESULT CALLBACK procControl(HWND h, UINT msg, WPARAM w, LPARAM l) {
     if (msg == g_barraCreada && g_barraCreada) { g_reintentos = 0; conectar(); return 0; }
     switch (msg) {
+        case WM_COPYDATA: { const auto m = recibir(l); return m && !g_vivos.empty() && peticion(*m) ? 1 : 0; }
         case WM_DISPLAYCHANGE: case WM_DPICHANGED: programarColocacion(); return 0;
         case WM_SETTINGCHANGE: if (w == SPI_SETWORKAREA || w == SPI_SETDESKWALLPAPER) programarColocacion(); return 0;
         case WM_PAPELERA: SetTimer(h, RelojPapelera, 300, nullptr); return 0;
         case WM_TIMER:
             KillTimer(h, w);
-            if (w == RelojColocar || (w == RelojRepaso && !g_arrastre)) colocarPanel();
-            else if (w == RelojConectar) conectar();
-            else if (w == RelojPapelera && g_panel && !g_iconos.empty()) {
-                bool hay = false;
-                for (int i = 0; i < cuantos(); ++i)
-                    if (!_wcsicmp(g_cfg.panel.accesos[i].destino.c_str(), L"shell:RecycleBinFolder")) { g_iconos[i] = cargarIcono(g_cfg.panel.accesos[i].destino, medida().icono); hay = true; }
-                if (hay) pintar();
+            switch (w) {
+                case RelojColocar: colocarTodo(); break;
+                case RelojRepaso: if (!g_arr.v) colocarTodo(); break;
+                case RelojConectar: conectar(); break;
+                case RelojGuardar: if (g_pendiente) guardarYa(); break;
+                case RelojArchivo: recargarDeDisco(false); break;
+                case RelojAviso: if (g_aviso) { DestroyWindow(g_aviso); g_aviso = nullptr; } break;
+                case RelojPapelera:
+                    for (auto& v : g_vivos) {
+                        bool hay = false;
+                        for (auto& i : v->iconos) if (esPapelera(i.destino)) { i = cargarIcono(i.destino, i.lado); hay = true; }
+                        if (hay) pintar(*v);
+                    }
+                    break;
             }
             return 0;
+        case WM_QUERYENDSESSION: if (g_pendiente) guardarYa(); return TRUE;
         case WM_DESTROY:
-            g_saliendo = true;
+            if (g_pendiente) guardarYa();
             if (g_avisoPapelera) SHChangeNotifyDeregister(g_avisoPapelera);
-            if (g_panel) DestroyWindow(g_panel);
+            if (HWND e = editor()) PostMessageW(e, WM_CLOSE, 0, 0);
+            for (auto& v : g_vivos) cerrarVentanas(*v);
+            if (g_aviso) DestroyWindow(g_aviso);
             PostQuitMessage(0);
             return 0;
     }
     return DefWindowProcW(h, msg, w, l);
 }
 
+void registrar(const wchar_t* nombre, WNDPROC p, UINT estilo = 0, HBRUSH fondo = nullptr) {
+    WNDCLASSEXW c{sizeof c}; c.hInstance = g_inst; c.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    c.lpszClassName = nombre; c.lpfnWndProc = p; c.style = estilo; c.hbrBackground = fondo; RegisterClassExW(&c);
+}
+
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE))) return 1;
+    if (FAILED(OleInitialize(nullptr))) return 1;
     int n = 0; LPWSTR* args = CommandLineToArgvW(GetCommandLineW(), &n);
     if (args && n == 3 && !wcscmp(args[1], L"--abrir")) return abrirDestino(args[2]);
+    if (args && n == 3 && !wcscmp(args[1], L"--editor")) return ejecutarEditor(inst, _wtoi(args[2]));
     LocalFree(args);
 
-    CreateMutexW(nullptr, TRUE, L"Local\\AppsBy-S.Repisa");
-    if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;   // una sola instancia
-
+    CreateMutexW(nullptr, TRUE, REPISA_NOMBRE(L"Local\\AppsBy-S.Repisa"));
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        MessageBoxW(nullptr, L"Repisa ya está en marcha.\n\nLos cambios de config.json se aplican solos. Para cerrarla: clic derecho en un panel y «Salir».", L"Repisa", MB_ICONINFORMATION | MB_SETFOREGROUND);
+        return 0;
+    }
     g_inst = inst;
+    const std::wstring carpeta = carpetaPrograma();
     g_exe.resize(32768); g_exe.resize(GetModuleFileNameW(nullptr, g_exe.data(), 32768)); g_exe.shrink_to_fit();
-    g_ruta = g_exe.substr(0, g_exe.rfind(L'\\') + 1) + L"config.json";
+    g_ruta = carpeta + L"config.json";
     g_cfg = cargarConfig(g_ruta);
 
-    WNDCLASSEXW c{sizeof c};
-    c.hInstance = inst; c.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    c.lpfnWndProc = procControl; c.lpszClassName = kClaseControl; RegisterClassExW(&c);
-    c.lpfnWndProc = procPanel; c.lpszClassName = kClasePanel; c.style = CS_DBLCLKS; RegisterClassExW(&c);
+    registrar(kClaseControl, procControl); registrar(kClasePanel, procPanel, CS_DBLCLKS); registrar(kClaseSombra, procSombra);
+    registrar(kClaseGuia, DefWindowProcW, 0, CreateSolidBrush(RGB(0x4C, 0xC2, 0xFF))); registrar(kClaseAviso, DefWindowProcW);
     g_barraCreada = RegisterWindowMessageW(L"TaskbarCreated");
     // No es una ventana «solo de mensajes» porque esas no reciben los avisos generales de Windows.
     g_control = CreateWindowExW(WS_EX_TOOLWINDOW, kClaseControl, L"Repisa", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, inst, nullptr);
     if (!g_control) return 1;
-    conectar();
+    poblar(); conectar();
 
-    MSG m;
-    while (GetMessageW(&m, nullptr, 0, 0) > 0) { TranslateMessage(&m); DispatchMessageW(&m); }
-    g_dw.Reset(); g_d2d.Reset();
-    CoUninitialize();
+    // Windows avisa cuando cambia algo en la carpeta de config.json. Es una espera, no un sondeo.
+    HANDLE cambios = FindFirstChangeNotificationW(carpeta.c_str(), FALSE, FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_FILE_NAME);
+    DWORD esperas = cambios != INVALID_HANDLE_VALUE ? 1 : 0;
+    for (bool fin = false; !fin;) {
+        if (MsgWaitForMultipleObjectsEx(esperas, &cambios, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE) == WAIT_OBJECT_0 && esperas) {
+            SetTimer(g_control, RelojArchivo, 250, nullptr);
+            if (!FindNextChangeNotification(cambios)) esperas = 0;
+        }
+        for (MSG m; !fin && PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE);) {
+            if (m.message == WM_QUIT) fin = true; else { TranslateMessage(&m); DispatchMessageW(&m); }
+        }
+    }
+    if (cambios != INVALID_HANDLE_VALUE) FindCloseChangeNotification(cambios);
+    g_vivos.clear(); soltarDibujo();
+    OleUninitialize();
     return 0;
 }

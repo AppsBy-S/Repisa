@@ -29,6 +29,8 @@ struct Valor {
         if (tipo == Objeto) for (auto& [c, v] : objeto) if (c == k) return &v;
         return nullptr;
     }
+    Valor* buscar(std::string_view k) { return const_cast<Valor*>(std::as_const(*this).buscar(k)); }
+    static Valor vacia() { Valor v; v.tipo = Lista; return v; }
     void poner(std::string_view k, Valor v) {
         if (tipo != Objeto) { *this = Valor(); tipo = Objeto; }
         for (auto& [c, x] : objeto) if (c == k) { x = std::move(v); return; }

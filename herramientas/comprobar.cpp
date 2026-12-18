@@ -1,5 +1,6 @@
 // Comprobaciones sobre Repisa.exe en marcha. Uso: comprobar.exe <info|escritorio|ciclos|editar|abrir|reposo|recrear|salir> [...]
 // Los clics se envían directamente al panel: no mueven el ratón.
+#define NOMINMAX
 #include <windows.h>
 #include <psapi.h>
 #include <gdiplus.h>
@@ -13,8 +14,9 @@
 #pragma comment(lib,"gdiplus")
 #pragma comment(lib,"ole32")
 #pragma comment(lib,"advapi32")
-static HWND panel(){ return FindWindowW(L"RepisaPanel",nullptr); }
-static HWND control(){ return FindWindowW(L"RepisaControl",nullptr); }
+#include "../src/mensajes.h"
+static HWND panel(){ return FindWindowW(kClasePanel,nullptr); }
+static HWND control(){ return FindWindowW(kClaseControl,nullptr); }
 static DWORD pid(){ DWORD p=0; GetWindowThreadProcessId(control(),&p); return p; }
 static void bombear(){ MSG m; while(PeekMessageW(&m,nullptr,0,0,PM_REMOVE)) DispatchMessageW(&m); }
 template<class F> static bool hasta(F f,DWORD ms=5000){ ULONGLONG t=GetTickCount64(); do{ bombear(); if(f())return true; Sleep(10);}while(GetTickCount64()-t<ms); return f(); }
@@ -31,7 +33,7 @@ static bool alcanzable(){ RECT r; if(!GetWindowRect(panel(),&r))return false; re
 static void captura(const wchar_t*f){ Gdiplus::GdiplusStartupInput in; ULONG_PTR t; Gdiplus::GdiplusStartup(&t,&in,nullptr); { RECT r; GetWindowRect(panel(),&r); InflateRect(&r,24,24); int w=r.right-r.left,h=r.bottom-r.top; HDC s=GetDC(nullptr),d=CreateCompatibleDC(s); HBITMAP b=CreateCompatibleBitmap(s,w,h); auto o=SelectObject(d,b); BitBlt(d,0,0,w,h,s,r.left,r.top,SRCCOPY); SelectObject(d,o); Gdiplus::Bitmap g(b,nullptr); CLSID c; CLSIDFromString(L"{557CF406-1A04-11D3-9A73-0000F81EF32E}",&c); g.Save(f,&c); DeleteObject(b); DeleteDC(d); ReleaseDC(nullptr,s);} Gdiplus::GdiplusShutdown(t); }
 static void raton(UINT m,int x,int y,WPARAM w=0){ PostMessageW(panel(),m,w,MAKELPARAM(x,y)); }
 static HWND menuAbierto(){ HWND h=FindWindowW(L"#32768",nullptr); DWORD p=0; if(h)GetWindowThreadProcessId(h,&p); return h&&p==pid()&&IsWindowVisible(h)?h:nullptr; }
-static bool menu(int bajar,bool aceptar){ raton(WM_RBUTTONUP,30,30); if(!hasta([]{return menuAbierto()!=nullptr;}))return false; HWND c=control(); for(int i=0;i<bajar;i++)PostMessageW(c,WM_KEYDOWN,VK_DOWN,0); PostMessageW(c,WM_KEYDOWN,aceptar?VK_RETURN:VK_ESCAPE,0); bool r=hasta([]{return !menuAbierto();}); quieto(); return r; }
+static bool menu(int bajar,bool aceptar){ RECT mr; GetWindowRect(panel(),&mr); raton(WM_RBUTTONUP,3,(mr.bottom-mr.top)/2); if(!hasta([]{return menuAbierto()!=nullptr;}))return false; HWND c=control(); for(int i=0;i<abs(bajar);i++)PostMessageW(c,WM_KEYDOWN,bajar>0?VK_DOWN:VK_UP,0); PostMessageW(c,WM_KEYDOWN,aceptar?VK_RETURN:VK_ESCAPE,0); bool r=hasta([]{return !menuAbierto();}); quieto(); return r; }
 static RECT caja(){ RECT r{}; GetWindowRect(panel(),&r); return r; }
 static std::set<HWND> ventanas(){ std::set<HWND> s; EnumWindows([](HWND h,LPARAM p)->BOOL{ int c=0; if(IsWindowVisible(h)&&GetWindowTextLengthW(h)>0&&!(GetWindowLongW(h,GWL_EXSTYLE)&WS_EX_TOOLWINDOW)) { BOOL oc=0; (void)oc; (void)c; ((std::set<HWND>*)p)->insert(h);} return TRUE; },(LPARAM)&s); return s; }
 static std::wstring proceso(HWND h){ DWORD p; GetWindowThreadProcessId(h,&p); HANDLE q=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,p); wchar_t b[512]{}; DWORD n=512; if(q){QueryFullProcessImageNameW(q,0,b,&n);CloseHandle(q);} std::wstring s=b; return s.substr(s.rfind(L'\\')+1); }
@@ -59,5 +61,5 @@ int wmain(int c,wchar_t**v){ SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT
       if(nueva){ PostMessageW(n,WM_CLOSE,0,0); hasta([&]{return !IsWindow(n)||!IsWindowVisible(n);}); } } info("Tras abrir"); }
   else if(q==L"reposo"){ DWORD s=c>2?_wtoi(v[2]):300; auto a=datos(); info("Inicio"); Sleep(s*1000); auto b=datos(); info("Final"); printf("CPU usada en %lu s: %.3f ms\n",s,b.cpu-a.cpu); ok(b.cpu==a.cpu,"0 % de CPU en reposo"); }
   else if(q==L"recrear"){ HWND a=panel(); RECT r=caja(); DWORD p=pid(); PostMessageW(control(),RegisterWindowMessageW(L"TaskbarCreated"),0,0); quieto(); RECT s=caja(); ok(pid()==p&&IsWindow(panel())&&EqualRect(&r,&s),"aviso TaskbarCreated simulado"); printf("misma ventana=%d\n",a==panel()); PostMessageW(control(),WM_DISPLAYCHANGE,32,0); hasta([]{return false;},2000); s=caja(); ok(EqualRect(&r,&s)&&IsWindowVisible(panel()),"aviso de cambio de pantallas simulado: conserva la posicion"); info("Despues"); }
-  else if(q==L"salir"){ ok(menu(2,true)&&hasta([]{return !control();}),"Salir desde el menu"); }
+  else if(q==L"salir"){ ok(menu(-1,true)&&hasta([]{return !control();}),"Salir desde el menu"); }
   return malos?1:0; }
