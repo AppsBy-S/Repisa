@@ -37,7 +37,7 @@ constexpr wchar_t kClaseSombra[] = L"RepisaSombra", kClaseGuia[] = L"RepisaGuia"
 constexpr unsigned kAcento = 0x4CC2FF;
 constexpr UINT WM_PAPELERA = WM_APP + 1, WM_APPS = WM_APP + 2;
 enum Reloj : UINT_PTR { RelojColocar = 1, RelojRepaso, RelojConectar, RelojPapelera, RelojGuardar, RelojArchivo, RelojAviso, RelojTracker, RelojApps, RelojFondo };
-enum Orden : UINT { OrdenEditar = 1, OrdenPersonalizar, OrdenNuevo, OrdenEliminar, OrdenSalir, OrdenAbrir, OrdenQuitar, OrdenNuevoArchivos, OrdenNuevoTracker, OrdenSiempre, OrdenAlPulsar, OrdenIconos, OrdenInicio, OrdenImportar, OrdenCopiar, OrdenRestaurar };
+enum Orden : UINT { OrdenEditar = 1, OrdenPersonalizar, OrdenNuevo, OrdenEliminar, OrdenSalir, OrdenAbrir, OrdenQuitar, OrdenNuevoArchivos, OrdenNuevoTracker, OrdenSiempre, OrdenAlPulsar, OrdenIconos, OrdenInicio, OrdenImportar, OrdenCopiar, OrdenRestaurar, OrdenNombres };
 
 struct Vivo {
     Valor json; Panel p;             // lo guardado
@@ -732,6 +732,7 @@ void menu(Vivo& v, POINT p, int acceso) {
     }
     AppendMenuW(m, MF_STRING, OrdenEditar, g_edicion ? L"Terminar edición" : L"Modo edición");
     AppendMenuW(m, MF_STRING, OrdenPersonalizar, L"Personalizar…");
+    if (!tracker) AppendMenuW(m, v.p.medidas.nombres ? MF_STRING | MF_CHECKED : MF_STRING, OrdenNombres, L"Mostrar los nombres");
     AppendMenuW(m, MF_STRING, OrdenNuevo, L"Nuevo panel de accesos");
     AppendMenuW(m, MF_STRING, OrdenNuevoArchivos, L"Nuevo panel de archivos");
     AppendMenuW(m, MF_STRING, OrdenNuevoTracker, L"Nuevo Tracker");
@@ -760,6 +761,7 @@ void menu(Vivo& v, POINT p, int acceso) {
     switch (o) {
         case OrdenEditar: ponerEdicion(!g_edicion); break;
         case OrdenPersonalizar: personalizar(*w); break;
+        case OrdenNombres: if (!esTracker(*w)) { Valor j = w->json; j.poner("nombres", !w->p.medidas.nombres); if (cambiar(*w, std::move(j))) avisarEditor(*w); } break;
         case OrdenNuevo: if (g_hayPantalla) nuevoPanel(*w, Tipo::Accesos); break;
         case OrdenNuevoArchivos: if (g_hayPantalla) nuevoPanel(*w, Tipo::Archivos); break;
         case OrdenNuevoTracker: if (g_hayPantalla) nuevoPanel(*w, Tipo::Tracker); break;

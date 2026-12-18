@@ -28,7 +28,7 @@ Ejecuta las pruebas y deja en `salida\` el programa, `Repisa.exe`, y su instalad
 
 - **Abrir:** doble clic en un icono (o un clic, si lo eliges en el editor).
 - **Añadir:** arrastra al panel programas, accesos directos, archivos, carpetas o enlaces del navegador. El original no se mueve. De los `.lnk` y `.url` se guarda una copia en `accesos\`, que no se borra al quitar el acceso.
-- **Clic derecho en un panel:** Modo edición, Personalizar, nuevos paneles (de accesos, de archivos o Tracker), Eliminar panel, Copia de seguridad, Windows y Salir.
+- **Clic derecho en un panel:** Modo edición, Personalizar, Mostrar los nombres (los enseña u oculta en ese panel), nuevos paneles (de accesos, de archivos o Tracker), Eliminar panel, Copia de seguridad, Windows y Salir.
 - **Modo edición:** arrastra el fondo para mover el panel y los bordes para cambiar su tamaño; arrastra un icono para reordenarlo o llevarlo a otro panel; pulsa la × para quitarlo. Con Alt pulsado no se alinea con las guías.
 - **Personalizar:** colores, opacidad, esquinas, marco, sombra, iconos, accesos y estilos. Los cambios se ven al momento.
 
