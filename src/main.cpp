@@ -10,6 +10,7 @@
 // «Siempre actualizado», que vuelve a armar el suyo mientras la pantalla está encendida y la sesión abierta.
 #include "config.h"
 #include "dibujo.h"
+#include "escritorio.h"
 #include "iconos.h"
 #include "mensajes.h"
 #include "tracker.h"
@@ -34,7 +35,7 @@ constexpr wchar_t kClaseSombra[] = L"RepisaSombra", kClaseGuia[] = L"RepisaGuia"
 constexpr unsigned kAcento = 0x4CC2FF;
 constexpr UINT WM_PAPELERA = WM_APP + 1;
 enum Reloj : UINT_PTR { RelojColocar = 1, RelojRepaso, RelojConectar, RelojPapelera, RelojGuardar, RelojArchivo, RelojAviso, RelojTracker };
-enum Orden : UINT { OrdenEditar = 1, OrdenPersonalizar, OrdenNuevo, OrdenEliminar, OrdenSalir, OrdenAbrir, OrdenQuitar, OrdenNuevoArchivos, OrdenNuevoTracker, OrdenSiempre, OrdenAlPulsar };
+enum Orden : UINT { OrdenEditar = 1, OrdenPersonalizar, OrdenNuevo, OrdenEliminar, OrdenSalir, OrdenAbrir, OrdenQuitar, OrdenNuevoArchivos, OrdenNuevoTracker, OrdenSiempre, OrdenAlPulsar, OrdenIconos, OrdenInicio, OrdenImportar };
 
 struct Vivo {
     Valor json; Panel p;             // lo guardado
@@ -70,6 +71,8 @@ struct { Vivo* v = nullptr; int acceso = -1; unsigned bordes = 0; POINT inicio{}
 Metrica medida(const Vivo& v) { return metrica(v.medidas, g_ppp); }
 void recargarDeDisco(bool avisar);
 void arrancarTracker();
+void lanzar(const std::wstring& opciones);
+bool marcado(const char* clave) { auto v = g_cfg.doc.buscar(clave); return v && v->tipo == Valor::Logico && v->logico; }
 bool esTracker(const Vivo& v) { return v.p.tipo == Tipo::Tracker; }
 
 Vivo* porId(int id) { for (auto& v : g_vivos) if (v->p.id == id) return v.get(); return nullptr; }
@@ -558,7 +561,9 @@ void recargarDeDisco(bool perdido) {
     perdido = perdido || g_pendiente;
     KillTimer(g_control, RelojGuardar); g_pendiente = false;
     soltarArrastre();
+    const bool ocultos = marcado("ocultar_iconos");
     g_cfg = std::move(n); poblar(); conectar();
+    if (marcado("ocultar_iconos") != ocultos) lanzar(ocultos ? L"--iconos mostrar" : L"--iconos ocultar");
     if (perdido) avisar(L"config.json ha cambiado fuera de Repisa. He cargado esa versión.");
     for (auto& v : g_vivos) avisarEditor(*v);
 }
@@ -597,11 +602,11 @@ void personalizar(const Vivo& v) {
     else lanzar(L"--editor " + std::to_wstring(v.p.id));
 }
 
-void nuevoPanel(const Vivo& modelo, Tipo tipo) {
+bool nuevoPanel(const Vivo& modelo, Tipo tipo, Valor accesos = Valor::vacia()) {
     Valor j; int id = 1;
     for (auto& v : g_vivos) id = std::max(id, v->p.id + 1);
     for (auto k : kClavesEstilo) if (auto x = modelo.json.buscar(k)) j.poner(k, *x);
-    j.poner("id", id); j.poner("accesos", Valor::vacia());
+    j.poner("id", id); j.poner("accesos", std::move(accesos));
     if (tipo == Tipo::Archivos) { j.poner("tipo", "archivos"); j.poner("icono", 32); j.poner("separacion", 8); j.poner("nombres", true); }
     if (tipo == Tipo::Tracker) {
         Valor t; t.poner("siempre", true); t.poner("cada", 2); t.poner("orden", "cpu"); t.poner("texto", 12); t.poner("acento", "#FC4D0A");
@@ -611,6 +616,12 @@ void nuevoPanel(const Vivo& modelo, Tipo tipo) {
     const auto m = metrica(v->p.medidas, g_ppp);
     Caja c{0, 0, std::min(g_zona.w, anchoPara(tipo == Tipo::Accesos ? 2 : 1, m)), std::min(g_zona.h, altoPara(tipo == Tipo::Archivos ? 4 : 1, m))};
     if (tipo == Tipo::Tracker) c = {0, 0, std::min(g_zona.w, px(400, g_ppp)), std::min(g_zona.h, px(460, g_ppp))};
+    if (const int n = v->n()) {   // importado: proporción parecida a la de la pantalla
+        const int col = tipo == Tipo::Archivos ? filasPara(n, 10) : std::max(2, int(std::ceil(std::sqrt(n * 1.5))));
+        const auto t = ajustar(n, {std::min(g_zona.w, anchoPara(col, m)), std::min(g_zona.h, altoPara(filasPara(n, col), m))}, {g_zona.w, g_zona.h}, m);
+        if (!t) return false;
+        c.w = t->w; c.h = t->h;
+    }
     const int s = px(20, g_ppp); bool libre = false;
     for (int y = g_zona.y + s; !libre && y + c.h <= g_zona.y + g_zona.h; y += s) for (int x = g_zona.x + s; !libre && x + c.w <= g_zona.x + g_zona.w; x += s) {
         libre = std::none_of(g_vivos.begin(), g_vivos.end(), [&](auto& o) { return tocan({x - s / 2, y - s / 2, c.w + s, c.h + s}, o->caja); });
@@ -620,6 +631,22 @@ void nuevoPanel(const Vivo& modelo, Tipo tipo) {
     ponerCaja(*v, encajar(c, g_zona));
     g_vivos.push_back(std::move(v));
     ponerEdicion(tipo != Tipo::Tracker || g_edicion); conectar(); guardarYa();
+    return true;
+}
+
+// Al salir se vuelven a mostrar, salvo que ya estuvieran ocultos antes de usar esta opción.
+void alternarIconos() {
+    const bool si = !marcado("ocultar_iconos");
+    if (si) g_cfg.doc.poner("iconos_ya_ocultos", iconosOcultos());
+    g_cfg.doc.poner("ocultar_iconos", si); guardarYa();
+    if (si || !marcado("iconos_ya_ocultos")) lanzar(si ? L"--iconos ocultar" : L"--iconos mostrar");
+    if (si) avisar(L"Iconos ocultos. Vuelven al salir de Repisa. También puedes mostrarlos con clic derecho en el escritorio, en «Ver».");
+}
+
+void alternarInicio() {
+    const Inicio e = inicioConWindows();
+    if (e == Inicio::Desactivado) { avisar(L"Windows lo tiene desactivado. Actívalo en Configuración > Aplicaciones > Inicio."); return; }
+    if (!ponerInicio(e == Inicio::No)) avisar(L"No se ha podido cambiar el arranque.");
 }
 
 void eliminarPanel(int id) {
@@ -652,7 +679,13 @@ void menu(Vivo& v, POINT p, int acceso) {
     AppendMenuW(m, MF_STRING, OrdenNuevoArchivos, L"Nuevo panel de archivos");
     AppendMenuW(m, MF_STRING, OrdenNuevoTracker, L"Nuevo Tracker");
     AppendMenuW(m, g_vivos.size() > 1 ? MF_STRING : MF_STRING | MF_GRAYED, OrdenEliminar, L"Eliminar panel…");
+    HMENU win = CreatePopupMenu();   // DestroyMenu lo destruye con el principal
+    AppendMenuW(win, marcado("ocultar_iconos") ? MF_STRING | MF_CHECKED : MF_STRING, OrdenIconos, L"Ocultar los iconos del escritorio");
+    AppendMenuW(win, inicioConWindows() == Inicio::Si ? MF_STRING | MF_CHECKED : MF_STRING, OrdenInicio, L"Iniciar con Windows");
+    AppendMenuW(win, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(win, MF_STRING, OrdenImportar, L"Importar lo que hay en el escritorio…");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_POPUP, reinterpret_cast<UINT_PTR>(win), L"Windows");
     AppendMenuW(m, MF_STRING, OrdenSalir, L"Salir");
     HWND antes = GetForegroundWindow();
     SetForegroundWindow(g_control);   // necesario para que el menú se cierre al hacer clic fuera
@@ -671,6 +704,9 @@ void menu(Vivo& v, POINT p, int acceso) {
         case OrdenNuevoTracker: if (g_hayPantalla) nuevoPanel(*w, Tipo::Tracker); break;
         case OrdenSiempre: case OrdenAlPulsar: if (tracker) ajustarTracker(*w, "siempre", o == OrdenSiempre); break;
         case OrdenEliminar: eliminarPanel(id); break;
+        case OrdenIconos: alternarIconos(); break;
+        case OrdenInicio: alternarInicio(); break;
+        case OrdenImportar: lanzar(L"--importar"); break;
         case OrdenAbrir: if (mismo) abrir(*w, acceso); break;
         case OrdenQuitar: if (mismo) quitar(*w, acceso); break;
     }
@@ -702,6 +738,12 @@ bool peticion(const Valor& m) {
         }
         if (v) avisarEditor(*v);
         return todos;
+    }
+    if (o->texto == "importar" && g_hayPantalla) {
+        bool bien = true; auto modelo = [&]() -> const Vivo& { for (auto& w : g_vivos) if (!esTracker(*w)) return *w; return *g_vivos.front(); };
+        for (auto [k, t] : {std::pair{"accesos", Tipo::Accesos}, {"archivos", Tipo::Archivos}})
+            if (auto l = m.buscar(k); l && l->tipo == Valor::Lista && !l->lista.empty()) bien = nuevoPanel(modelo(), t, *l) && bien;
+        return bien;
     }
     if (o->texto == "raiz") {
         for (auto k : {"abrir_con", "guias", "estilos"}) if (auto x = m.buscar(k)) g_cfg.doc.poner(k, *x);
@@ -875,7 +917,7 @@ LRESULT CALLBACK procSombra(HWND h, UINT msg, WPARAM w, LPARAM l) {
 }
 
 LRESULT CALLBACK procControl(HWND h, UINT msg, WPARAM w, LPARAM l) {
-    if (msg == g_barraCreada && g_barraCreada) { g_reintentos = 0; conectar(); return 0; }
+    if (msg == g_barraCreada && g_barraCreada) { g_reintentos = 0; conectar(); if (marcado("ocultar_iconos")) lanzar(L"--iconos ocultar"); return 0; }
     switch (msg) {
         case WM_COPYDATA: { const auto m = recibir(l); return m && !g_vivos.empty() && peticion(*m) ? 1 : 0; }
         case WM_DISPLAYCHANGE: case WM_DPICHANGED: programarColocacion(); return 0;
@@ -911,8 +953,12 @@ LRESULT CALLBACK procControl(HWND h, UINT msg, WPARAM w, LPARAM l) {
             if (w == WTS_SESSION_UNLOCK) { g_bloqueada = false; arrancarTracker(); }
             return 0;
         case WM_QUERYENDSESSION: if (g_pendiente) guardarYa(); return TRUE;
+        case WM_ENDSESSION:   // si Repisa no va a arrancar con Windows, los iconos no pueden quedarse ocultos
+            if (w && marcado("ocultar_iconos") && !marcado("iconos_ya_ocultos") && inicioConWindows() != Inicio::Si) mostrarIconosAlReiniciar();
+            return 0;
         case WM_DESTROY:
             if (g_pendiente) guardarYa();
+            if (marcado("ocultar_iconos") && !marcado("iconos_ya_ocultos")) lanzar(L"--iconos mostrar");
             if (g_avisoPapelera) SHChangeNotifyDeregister(g_avisoPapelera);
             pararTracker(); WTSUnRegisterSessionNotification(h); if (g_avisoPantalla) UnregisterPowerSettingNotification(g_avisoPantalla);
             if (HWND e = editor()) PostMessageW(e, WM_CLOSE, 0, 0);
@@ -937,6 +983,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     int n = 0; LPWSTR* args = CommandLineToArgvW(GetCommandLineW(), &n);
     if (args && n == 3 && !wcscmp(args[1], L"--abrir")) return abrirDestino(args[2]);
     if (args && n == 3 && !wcscmp(args[1], L"--editor")) return ejecutarEditor(inst, _wtoi(args[2]));
+    if (args && n == 3 && !wcscmp(args[1], L"--iconos")) return ponerIconos(!wcscmp(args[2], L"ocultar"));
+    if (args && n == 2 && !wcscmp(args[1], L"--importar")) return importarEscritorio();
+    if (args && n == 2 && !wcscmp(args[1], L"--restaurar")) return restaurarWindows();
     LocalFree(args);
 
     CreateMutexW(nullptr, TRUE, REPISA_NOMBRE(L"Local\\AppsBy-S.Repisa"));
@@ -959,6 +1008,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     WTSRegisterSessionNotification(g_control, NOTIFY_FOR_THIS_SESSION);
     g_avisoPantalla = RegisterPowerSettingNotification(g_control, &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
     poblar(); conectar();
+    if (marcado("ocultar_iconos")) lanzar(L"--iconos ocultar");
 
     // Windows avisa cuando cambia algo en la carpeta de config.json. Es una espera, no un sondeo.
     HANDLE cambios = FindFirstChangeNotificationW(carpeta.c_str(), FALSE, FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_FILE_NAME);

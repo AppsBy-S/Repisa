@@ -18,5 +18,6 @@ int abrirDestino(const std::wstring& destino);
 
 // Prepara algo añadido por el usuario. De los .lnk y .url guarda una copia propia en «accesos\».
 // Nunca mueve, cambia ni borra el original. Devuelve vacío si no se pudo copiar.
+std::wstring copiaIgual(const std::wstring& ruta);    // copia idéntica que ya haya en «accesos\», o vacío
 std::wstring importarDestino(const std::wstring& ruta);
 std::wstring nombreBonito(std::wstring nombre);

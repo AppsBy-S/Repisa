@@ -135,6 +135,23 @@ std::wstring nombreBonito(std::wstring n) {
     return n;
 }
 
+static bool esEnlace(const std::wstring& r) { return r.size() > 4 && (!_wcsicmp(r.c_str() + r.size() - 4, L".lnk") || !_wcsicmp(r.c_str() + r.size() - 4, L".url")); }
+
+static bool leerPequeno(const std::wstring& ruta, std::string& s) {
+    HANDLE h = CreateFileW(ruta.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr); if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER t{}; DWORD n = 0; bool ok = GetFileSizeEx(h, &t) && t.QuadPart <= 1024 * 1024;
+    if (ok) { s.resize(size_t(t.QuadPart)); ok = ReadFile(h, s.data(), DWORD(s.size()), &n, nullptr) && n == s.size(); }
+    CloseHandle(h); return ok;
+}
+
+std::wstring copiaIgual(const std::wstring& ruta) {
+    std::string a, b; if (!esEnlace(ruta) || !leerPequeno(ruta, a)) return {};
+    const std::wstring base = carpetaPrograma(); std::wstring r; WIN32_FIND_DATAW d;
+    HANDLE h = FindFirstFileW((base + L"accesos\\*" + ruta.substr(ruta.size() - 4)).c_str(), &d); if (h == INVALID_HANDLE_VALUE) return {};
+    do if (d.nFileSizeLow == a.size() && leerPequeno(base + L"accesos\\" + d.cFileName, b) && a == b) r = std::wstring(L"accesos\\") + d.cFileName; while (r.empty() && FindNextFileW(h, &d));
+    FindClose(h); return r;
+}
+
 std::wstring importarDestino(const std::wstring& ruta) {
     constexpr std::wstring_view apps = L"::{4234D49B-0245-4DF3-B780-3893943456E1}\\";
     if (!_wcsnicmp(ruta.c_str(), apps.data(), apps.size())) return L"shell:AppsFolder\\" + ruta.substr(apps.size());
@@ -144,6 +161,7 @@ std::wstring importarDestino(const std::wstring& ruta) {
 
     const std::wstring base = carpetaPrograma(), carpeta = base + L"accesos\\";
     if (!_wcsnicmp(ruta.c_str(), carpeta.c_str(), carpeta.size())) return ruta.substr(base.size());
+    if (auto c = copiaIgual(ruta); !c.empty()) return c;
     CreateDirectoryW(carpeta.c_str(), nullptr);
     std::wstring nombre = ruta.substr(ruta.rfind(L'\\') + 1); nombre.resize(nombre.size() - 4);
     for (int i = 1; i < 1000; ++i) {

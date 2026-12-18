@@ -2,7 +2,7 @@
 
 Paneles flotantes de accesos directos para el escritorio de Windows 11. Nativo (C++20 y Win32), un solo `.exe`, sin instalación, sin red y sin telemetría.
 
-**Estado: fase 2, con paneles Tracker y Archivos.** Varios paneles, editor visual, arrastrar y soltar y estilos. No oculta los iconos de Windows ni toca el registro o el arranque.
+**Estado: fase 3.** Varios paneles, Tracker, editor visual, estilos y sustitución opcional de los iconos de Windows. De entrada no oculta los iconos ni arranca con Windows: se activa en el menú.
 
 ## Compilar
 
@@ -23,6 +23,22 @@ Ejecuta las pruebas y deja el programa en `salida\Repisa.exe`. Con `compilar.bat
 - **Personalizar:** colores, opacidad, esquinas, marco, sombra, iconos, accesos y estilos. Los cambios se ven al momento.
 
 El panel crece lo justo para que quepan todos los iconos. Si no puede crecer más en la pantalla, rechaza el cambio y muestra un aviso.
+
+### Sustituir los iconos de Windows
+
+Clic derecho en un panel, «Windows»:
+
+- **Ocultar los iconos del escritorio.** Usa el mismo ajuste que «Ver > Mostrar iconos del escritorio». No mueve ni borra nada. Los iconos vuelven al salir de Repisa, salvo que ya estuvieran ocultos antes.
+- **Iniciar con Windows.** Añade Repisa a los programas de inicio del usuario (clave `Run` del registro). También aparece en el Administrador de tareas.
+- **Importar lo que hay en el escritorio.** Crea un panel con los programas, carpetas y accesos directos, y otro con los archivos. Omite lo que ya esté en algún panel. En el escritorio no se mueve ni se borra nada.
+
+**Si algo falla y los iconos no vuelven**, cualquiera de estas opciones los recupera:
+
+1. Clic derecho en el escritorio, «Ver», «Mostrar iconos del escritorio». No necesita Repisa.
+2. Abrir Repisa y elegir «Salir».
+3. Ejecutar `Repisa.exe --restaurar`, que además quita el arranque con Windows.
+
+**Para desinstalar:** elige «Salir», ejecuta `Repisa.exe --restaurar` y borra la carpeta.
 
 ### Panel de archivos
 
@@ -45,6 +61,7 @@ Está junto al `.exe`; si no existe, se crea. Puedes editarlo con el programa en
 |---|---|
 | `abrir_con` | `doble_clic` o `un_clic` |
 | `guias` | `true` o `false`: guías de alineación |
+| `ocultar_iconos` | `true` oculta los iconos de Windows mientras Repisa está abierta |
 | `estilos` | Lista de estilos con nombre |
 | `paneles` | Lista de paneles. Cada uno tiene las claves siguientes |
 | `id` | Número propio del panel |
@@ -83,7 +100,21 @@ Limitaciones:
 
 ## Procesos
 
-El editor y la apertura de accesos se ejecutan en procesos aparte del mismo `.exe`, que terminan al acabar y devuelven toda su memoria.
+El editor, la apertura de accesos, la importación y el cambio de los iconos de Windows se ejecutan en procesos aparte del mismo `.exe`, que terminan al acabar y devuelven toda su memoria.
+
+## Resultados de la fase 3
+
+Probado el 18-12-2026 con una copia de prueba.
+
+| Criterio | Resultado | ¿Cumple? |
+|---|---|---|
+| Ocultar, mostrar, y ocultar de nuevo al abrir | Correcto, y los paneles siguen visibles con Win+D | Sí |
+| Los iconos vuelven al salir | Sí | Sí |
+| Tras un cierre forzado | Quedan ocultos hasta usar una de las tres formas de recuperarlos. `--restaurar` comprobado | Sí |
+| Cerrar sesión sin arranque con Windows | Deja los iconos a la vista para la próxima vez (aviso simulado) | Sin prueba real |
+| Arranque con Windows | Se escribe y se quita bien en el registro. Falta comprobarlo al iniciar sesión | Pendiente |
+| Importar | Probado con una carpeta de muestra: originales intactos y sin duplicados al repetir | Sí |
+| CPU y GPU en reposo, 2 minutos | 0 ms y sin uso de GPU, con 3 paneles y 7,7 MB de RAM privada | Sí |
 
 ## Resultados del Tracker
 
