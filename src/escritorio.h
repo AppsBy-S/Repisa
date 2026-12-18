@@ -11,4 +11,5 @@ void mostrarIconosAlReiniciar();             // al cerrar la sesión ya no se pu
 Inicio inicioConWindows();
 bool ponerInicio(bool si);
 int importarEscritorio();
+int desinstalar();                           // solo la copia instalada
 int restaurarWindows();                      // muestra los iconos y quita el arranque

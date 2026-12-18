@@ -370,7 +370,7 @@ int ejecutarEditor(HINSTANCE inst, int id) {
     if (FindWindowW(kClaseEditor, nullptr)) return 0;
     g_inst = inst; g_id = id;
     INITCOMMONCONTROLSEX i{sizeof i, ICC_BAR_CLASSES | ICC_TAB_CLASSES | ICC_STANDARD_CLASSES}; InitCommonControlsEx(&i);
-    WNDCLASSEXW c{sizeof c}; c.lpfnWndProc = DefDlgProcW; c.cbWndExtra = DLGWINDOWEXTRA; c.hInstance = inst; c.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    WNDCLASSEXW c{sizeof c}; c.lpfnWndProc = DefDlgProcW; c.cbWndExtra = DLGWINDOWEXTRA; c.hInstance = inst; c.hCursor = LoadCursorW(nullptr, IDC_ARROW); c.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
     c.hbrBackground = GetSysColorBrush(COLOR_BTNFACE); c.lpszClassName = kClaseEditor; RegisterClassExW(&c);
     return DialogBoxParamW(inst, MAKEINTRESOURCEW(IDD_EDITOR), nullptr, procEditor, 0) < 0 ? 1 : 0;
 }

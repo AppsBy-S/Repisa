@@ -1053,6 +1053,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     if (args && n == 3 && !wcscmp(args[1], L"--editor")) return ejecutarEditor(inst, _wtoi(args[2]));
     if (args && n == 3 && !wcscmp(args[1], L"--iconos")) return ponerIconos(!wcscmp(args[2], L"ocultar"));
     if (args && n == 2 && !wcscmp(args[1], L"--importar")) return importarEscritorio();
+    if (args && n == 2 && !wcscmp(args[1], L"--desinstalar")) return desinstalar();
     if (args && n == 2 && !wcscmp(args[1], L"--restaurar")) return restaurarWindows();
     if (args && (n == 3 || n == 4) && !wcscmp(args[1], L"--copia")) return copiaDeSeguridad(args[2], n == 4 ? args[3] : L"");
     LocalFree(args);

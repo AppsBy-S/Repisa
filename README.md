@@ -4,6 +4,16 @@ Paneles flotantes de accesos directos para el escritorio de Windows 11. Nativo (
 
 **Estado: las cuatro fases, hechas.** Varios paneles, Tracker, editor visual, estilos, efecto cristal, copias de seguridad y sustitución opcional de los iconos de Windows. De entrada no oculta los iconos ni arranca con Windows: se activa en el menú.
 
+## Instalar
+
+Descarga `Instalar-Repisa.exe` de la [última versión](https://github.com/AppsBy-S/Repisa/releases/latest) y ábrelo. Instala Repisa solo para tu usuario, sin permisos de administrador, en `%LOCALAPPDATA%\Programs\Repisa`. Crea un acceso en Inicio y, si lo marcas, la inicia con Windows.
+
+- **Si ya usabas el `.exe` suelto:** elige «Instalar y traer mis paneles». Copia tus paneles, accesos y copias de seguridad sin tocar los originales. Si la Repisa suelta está abierta, la encuentra sola y la sustituye.
+- **Actualizar:** abre el instalador nuevo. Tus paneles se conservan.
+- **Desinstalar:** Configuración > Aplicaciones > Aplicaciones instaladas. Devuelve los iconos del escritorio y quita el arranque. Tus paneles se conservan, salvo que marques que se borren.
+
+El programa no está firmado, así que Windows puede mostrar un aviso de SmartScreen. Si prefieres no instalar nada, `Repisa.exe` funciona suelto desde cualquier carpeta en la que puedas escribir.
+
 ## Compilar
 
 Hacen falta las Build Tools de Visual Studio (o Visual Studio) con las herramientas de C++ x64 y un SDK de Windows 11.
@@ -12,7 +22,7 @@ Hacen falta las Build Tools de Visual Studio (o Visual Studio) con las herramien
 compilar.bat
 ```
 
-Ejecuta las pruebas y deja el programa en `salida\Repisa.exe`. Con `compilar.bat herramientas` compila además los programas de diagnóstico de `herramientas\` en `obj\`.
+Ejecuta las pruebas y deja en `salida\` el programa, `Repisa.exe`, y su instalador, `Instalar-Repisa.exe`. Con `compilar.bat herramientas` compila además los programas de diagnóstico de `herramientas\` en `obj\`.
 
 ## Usar
 

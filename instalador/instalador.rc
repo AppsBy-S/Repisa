@@ -1,0 +1,27 @@
+#pragma code_page(65001)
+#include <windows.h>
+#include "../src/version.h"
+#ifndef PROGRAMA
+#define PROGRAMA "../obj/Repisa.exe"
+#endif
+LANGUAGE LANG_SPANISH, SUBLANG_SPANISH_MODERN
+
+1 RT_MANIFEST "../src/app.manifest"
+1 ICON "../src/app.ico"
+10 RCDATA PROGRAMA
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION REPISA_VERSION_NUM
+PRODUCTVERSION REPISA_VERSION_NUM
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+  BLOCK "StringFileInfo" BEGIN BLOCK "0c0a04b0" BEGIN
+    VALUE "FileDescription", "Instalador de Repisa"
+    VALUE "ProductName", "Repisa"
+    VALUE "CompanyName", "AppsBy-S"
+    VALUE "FileVersion", REPISA_VERSION
+    VALUE "ProductVersion", REPISA_VERSION
+  END END
+  BLOCK "VarFileInfo" BEGIN VALUE "Translation", 0x0c0a, 1200 END
+END
