@@ -39,6 +39,7 @@
 #define IDC_ELIMINAR 273
 #define IDC_UNCLIC 274
 #define IDC_GUIAS 275
+#define IDC_CRISTAL 276
 
 #define IDD_TRACKER 106
 #define IDC_SIEMPRE 290

@@ -103,7 +103,7 @@ void rellenar() {
         SendMessageW(de(b.pagina, b.id), TBM_SETPOS, TRUE, n); ponerTextoBarra(b, n);
     }
     const Panel p = leerPanel(g_panel);
-    CheckDlgButton(g_pag[0], IDC_NOMBRES, p.medidas.nombres); InvalidateRect(de(0, IDC_FONDO), nullptr, TRUE); InvalidateRect(de(0, IDC_MARCO), nullptr, TRUE);
+    CheckDlgButton(g_pag[0], IDC_CRISTAL, p.cristal); CheckDlgButton(g_pag[0], IDC_NOMBRES, p.medidas.nombres); InvalidateRect(de(0, IDC_FONDO), nullptr, TRUE); InvalidateRect(de(0, IDC_MARCO), nullptr, TRUE);
     llenarAccesos(); llenarEstilos();
     const bool t = p.tipo == Tipo::Tracker;
     TCITEMW k{TCIF_TEXT}; k.pszText = const_cast<PWSTR>(t ? L"Tracker" : p.tipo == Tipo::Archivos ? L"Archivos" : L"Accesos"); TabCtrl_SetItem(GetDlgItem(g_dlg, IDC_PESTANAS), 1, &k);
@@ -317,6 +317,7 @@ INT_PTR CALLBACK procPagina(HWND d, UINT m, WPARAM w, LPARAM l) {
     } else if (aviso == BN_CLICKED) {
         if (id == IDC_FONDO || id == IDC_MARCO || id == IDC_ACENTO) elegirColor(id);
         else if (id == IDC_SIEMPRE || id == IDC_ALPULSAR) { Valor g = grupo("tracker"); g.poner("siempre", id == IDC_SIEMPRE); cambiarPanel("tracker", std::move(g)); EnableWindow(de(3, IDC_INTERVALO), id == IDC_SIEMPRE); }
+        else if (id == IDC_CRISTAL) cambiarPanel("cristal", IsDlgButtonChecked(d, id) == BST_CHECKED);
         else if (id == IDC_NOMBRES) cambiarPanel("nombres", IsDlgButtonChecked(d, id) == BST_CHECKED);
         else if (id == IDC_UNCLIC) cambiarRaiz("abrir_con", IsDlgButtonChecked(d, id) == BST_CHECKED ? "un_clic" : "doble_clic");
         else if (id == IDC_GUIAS) cambiarRaiz("guias", IsDlgButtonChecked(d, id) == BST_CHECKED);

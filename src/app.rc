@@ -7,8 +7,8 @@ LANGUAGE LANG_SPANISH, SUBLANG_SPANISH_MODERN
 1 RT_MANIFEST "app.manifest"
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION 0,4,1,0
-PRODUCTVERSION 0,4,1,0
+FILEVERSION 0,5,0,0
+PRODUCTVERSION 0,5,0,0
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
 BEGIN
@@ -16,8 +16,8 @@ BEGIN
     VALUE "FileDescription", "Repisa"
     VALUE "ProductName", "Repisa"
     VALUE "CompanyName", "AppsBy-S"
-    VALUE "FileVersion", "0.4.1"
-    VALUE "ProductVersion", "0.4.1"
+    VALUE "FileVersion", "0.5.0"
+    VALUE "ProductVersion", "0.5.0"
   END END
   BLOCK "VarFileInfo" BEGIN VALUE "Translation", 0x0c0a, 1200 END
 END
@@ -49,6 +49,7 @@ BEGIN
   GROUPBOX "Fondo", -1, 4, 2, 224, 58
   LTEXT "Color", -1, 12, 15, 48, 9
   CONTROL "Color del fondo", IDC_FONDO, "BUTTON", BS_OWNERDRAW | WS_TABSTOP, 66, 12, 40, 13
+  AUTOCHECKBOX "Efecto cristal", IDC_CRISTAL, 126, 14, 94, 10
   LTEXT "Opacidad", -1, 12, 30, 48, 9
   BARRA(IDC_OPACIDAD, 28)
   VALOR(IDC_OPACIDAD, 30)

@@ -62,7 +62,7 @@ static Valor porDefecto() {
     return raiz;
 }
 
-static bool valido(const Valor& doc) {
+bool configValida(const Valor& doc) {
     const Valor* l = doc.buscar("paneles");
     return l && l->tipo == Valor::Lista && !l->lista.empty() &&
            std::all_of(l->lista.begin(), l->lista.end(), [](const Valor& p) { return p.tipo == Valor::Objeto; });
@@ -86,6 +86,7 @@ Panel leerPanel(const Valor& p) {
     r.opacidadMarco = num(m, "opacidad", 35, 0, 100) / 100;
     r.opacidadSombra = num(s, "opacidad", 0, 0, 100) / 100;
     r.tamSombra = num(s, "tamano", 18, 1, 80);
+    if (auto v = p.buscar("cristal"); v && v->tipo == Valor::Logico) r.cristal = v->logico;
     if (auto v = p.buscar("nombres"); v && v->tipo == Valor::Logico) r.medidas.nombres = v->logico;
     auto es = [](const Valor* v, const char* t) { return v && v->tipo == Valor::Texto && v->texto == t; };
     const Valor *tipo = p.buscar("tipo"), *k = p.buscar("tracker");
@@ -127,7 +128,7 @@ static void completar(Config& c) {
     leerGeneral(c);
 }
 
-static DWORD leerTexto(const std::wstring& ruta, std::string& s) {
+DWORD leerArchivo(const std::wstring& ruta, std::string& s) {
     HANDLE h = CreateFileW(ruta.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
     if (h == INVALID_HANDLE_VALUE) return GetLastError();
     LARGE_INTEGER t{}; DWORD n = 0, e = ERROR_FILE_TOO_LARGE;
@@ -139,7 +140,7 @@ static DWORD leerTexto(const std::wstring& ruta, std::string& s) {
     return e;
 }
 
-static bool escribirAtomico(const std::wstring& ruta, const std::string& s) {
+bool escribirArchivo(const std::wstring& ruta, const std::string& s) {
     const std::wstring tmp = ruta + L".tmp";
     HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
@@ -159,9 +160,9 @@ static bool apartarDanado(const std::wstring& ruta) {
 
 Config cargarConfig(const std::wstring& ruta) {
     Config c; std::string s;
-    const DWORD e = leerTexto(ruta, s);
+    const DWORD e = leerArchivo(ruta, s);
     if (e == ERROR_SUCCESS)
-        if (auto v = json::Lector(s).leer(); v && valido(*v)) { c.doc = std::move(*v); c.enDisco = std::move(s); completar(c); return c; }
+        if (auto v = json::Lector(s).leer(); v && configValida(*v)) { c.doc = std::move(*v); c.enDisco = std::move(s); completar(c); return c; }
     c.doc = porDefecto(); completar(c);
     // Si no se pudo leer (por ejemplo, está bloqueado), no se pisa lo que haya.
     c.sePuedeGuardar = e == ERROR_FILE_NOT_FOUND || e == ERROR_SUCCESS;
@@ -172,9 +173,9 @@ Config cargarConfig(const std::wstring& ruta) {
 
 Lectura releer(const std::wstring& ruta, const std::string& conocido, Config& nueva) {
     std::string s;
-    if (leerTexto(ruta, s) != ERROR_SUCCESS || s == conocido) return Lectura::SinCambios;
+    if (leerArchivo(ruta, s) != ERROR_SUCCESS || s == conocido) return Lectura::SinCambios;
     auto v = json::Lector(s).leer();
-    if (!v || !valido(*v)) return Lectura::Danada;
+    if (!v || !configValida(*v)) return Lectura::Danada;
     nueva = Config(); nueva.doc = std::move(*v); nueva.enDisco = std::move(s); completar(nueva);
     return Lectura::Nueva;
 }
@@ -182,15 +183,15 @@ Lectura releer(const std::wstring& ruta, const std::string& conocido, Config& nu
 Guardado guardarConfig(Config& c, const std::wstring& ruta) {
     if (!c.sePuedeGuardar) return Guardado::Error;
     std::string o, hay; json::escribir(o, c.doc); o += '\n';
-    const DWORD e = leerTexto(ruta, hay);
+    const DWORD e = leerArchivo(ruta, hay);
     if (e == ERROR_SUCCESS) {
         auto v = json::Lector(hay).leer();
-        const bool sano = v && valido(*v);
+        const bool sano = v && configValida(*v);
         if (sano && hay != c.enDisco) return Guardado::CambiadoFuera;
         if (!sano && !apartarDanado(ruta)) return Guardado::Error;
         if (hay == o) return Guardado::Bien;
     } else if (e != ERROR_FILE_NOT_FOUND) return Guardado::Error;
-    if (!escribirAtomico(ruta, o)) return Guardado::Error;
+    if (!escribirArchivo(ruta, o)) return Guardado::Error;
     c.enDisco = std::move(o);
     return Guardado::Bien;
 }

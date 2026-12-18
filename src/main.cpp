@@ -9,6 +9,8 @@
 // En reposo no hay temporizadores: los que se usan son de un solo disparo. La excepción es el Tracker con
 // «Siempre actualizado», que vuelve a armar el suyo mientras la pantalla está encendida y la sesión abierta.
 #include "config.h"
+#include "copia.h"
+#include "cristal.h"
 #include "dibujo.h"
 #include "escritorio.h"
 #include "iconos.h"
@@ -34,8 +36,8 @@ namespace {
 constexpr wchar_t kClaseSombra[] = L"RepisaSombra", kClaseGuia[] = L"RepisaGuia", kClaseAviso[] = L"RepisaAviso";
 constexpr unsigned kAcento = 0x4CC2FF;
 constexpr UINT WM_PAPELERA = WM_APP + 1, WM_APPS = WM_APP + 2;
-enum Reloj : UINT_PTR { RelojColocar = 1, RelojRepaso, RelojConectar, RelojPapelera, RelojGuardar, RelojArchivo, RelojAviso, RelojTracker, RelojApps };
-enum Orden : UINT { OrdenEditar = 1, OrdenPersonalizar, OrdenNuevo, OrdenEliminar, OrdenSalir, OrdenAbrir, OrdenQuitar, OrdenNuevoArchivos, OrdenNuevoTracker, OrdenSiempre, OrdenAlPulsar, OrdenIconos, OrdenInicio, OrdenImportar };
+enum Reloj : UINT_PTR { RelojColocar = 1, RelojRepaso, RelojConectar, RelojPapelera, RelojGuardar, RelojArchivo, RelojAviso, RelojTracker, RelojApps, RelojFondo };
+enum Orden : UINT { OrdenEditar = 1, OrdenPersonalizar, OrdenNuevo, OrdenEliminar, OrdenSalir, OrdenAbrir, OrdenQuitar, OrdenNuevoArchivos, OrdenNuevoTracker, OrdenSiempre, OrdenAlPulsar, OrdenIconos, OrdenInicio, OrdenImportar, OrdenCopiar, OrdenRestaurar };
 
 struct Vivo {
     Valor json; Panel p;             // lo guardado
@@ -57,13 +59,14 @@ Config g_cfg;
 std::vector<std::unique_ptr<Vivo>> g_vivos;
 ULONG g_avisoPapelera = 0, g_avisoApps = 0;
 int g_reintentos = 0;
+HKEY g_claveFondo = nullptr; HANDLE g_cambioFondo = nullptr;   // solo si algún panel lleva el efecto cristal
 bool g_edicion = false, g_pendiente = false;
 
 std::unique_ptr<Medidor> g_medidor; bool g_midiendo = false, g_frio = true, g_apagada = false, g_bloqueada = false;
 HPOWERNOTIFY g_avisoPantalla = nullptr;
 
 bool g_hayPantalla = false;
-Caja g_zona; POINT g_origen{}; int g_ppp = 96;
+RECT g_pantalla{}; Caja g_zona; POINT g_origen{}; int g_ppp = 96;
 
 // Arrastre en modo edición: de un panel (mover o cambiar tamaño) o de un acceso (reordenar).
 struct { Vivo* v = nullptr; int acceso = -1; unsigned bordes = 0; POINT inicio{}; Caja caja; Valor json; bool movido = false; } g_arr;
@@ -200,6 +203,13 @@ void dibujar(const Vivo& v, ID2D1RenderTarget* rt) {
     if (FAILED(rt->CreateSolidColorBrush(color(0, 1), &pincel))) return;
     const float marco = float(v.medidas.marco) * e, r = std::min({float(v.medidas.radio) * e, W / 2, H / 2});
     // Con opacidad 0 queda un alfa de 1/255: no se ve, pero Windows sigue enviando clics y archivos arrastrados.
+    if (const auto& k = cristal(); p.cristal && !k.px.empty()) {   // el trozo del fondo de pantalla que queda debajo, ya desenfocado
+        ComPtr<ID2D1Bitmap> b; ComPtr<ID2D1BitmapBrush> t;
+        if (SUCCEEDED(rt->CreateBitmap({UINT32(k.w), UINT32(k.h)}, k.px.data(), k.w * 4, D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED)), &b)) && SUCCEEDED(rt->CreateBitmapBrush(b.Get(), &t))) {
+            t->SetTransform(D2D1::Matrix3x2F::Scale(float(kPasoCristal), float(kPasoCristal)) * D2D1::Matrix3x2F::Translation(-float(v.caja.x), -float(v.caja.y)));
+            rt->FillRoundedRectangle({{0, 0, W, H}, r, r}, t.Get());
+        }
+    }
     pincel->SetColor(color(p.fondo, std::max(p.opacidad, 1.4 / 255)));
     rt->FillRoundedRectangle({{0, 0, W, H}, r, r}, pincel.Get());
     if (marco > 0 && p.opacidadMarco > 0) {
@@ -261,6 +271,20 @@ void pintar(Vivo& v, bool conSombra = false) {
     componer(v.h, {g_origen.x + v.caja.x, g_origen.y + v.caja.y}, {v.caja.w, v.caja.h}, [&](ID2D1RenderTarget* rt) { dibujar(v, rt); });
 }
 
+// Prepara o suelta lo necesario para el efecto cristal. Devuelve si hay que repintar los paneles que lo llevan.
+bool ponerCristal() {
+    const bool hace = std::any_of(g_vivos.begin(), g_vivos.end(), [](auto& v) { return v->p.cristal; });
+    if (hace && !g_claveFondo && RegOpenKeyExW(HKEY_CURRENT_USER, L"Control Panel\\Desktop", 0, KEY_NOTIFY, &g_claveFondo) == ERROR_SUCCESS) {
+        // Windows apunta aquí cada cambio de fondo, también los de una presentación. Es un aviso, no un sondeo.
+        if (!g_cambioFondo) g_cambioFondo = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        RegNotifyChangeKeyValue(g_claveFondo, FALSE, REG_NOTIFY_CHANGE_LAST_SET, g_cambioFondo, TRUE);
+    }
+    if (hace) return g_hayPantalla && prepararCristal(g_pantalla);
+    if (g_claveFondo) { RegCloseKey(g_claveFondo); g_claveFondo = nullptr; }
+    soltarCristal(); KillTimer(g_control, RelojFondo);
+    return false;
+}
+
 // ---------------------------------------------------------------- Datos y guardado
 
 void cargarIconos(Vivo& v) {
@@ -313,7 +337,7 @@ void ponerCaja(Vivo& v, Caja c) {
 // Único camino para cambiar el contenido o el aspecto de un panel. El panel crece lo justo;
 // si no cabe en la pantalla, no cambia nada y sale un aviso.
 bool cambiar(Vivo& v, Valor nuevo, bool desdeEditor = false) {
-    Panel p = interpretar(nuevo);
+    Panel p = interpretar(nuevo); const bool otroCristal = p.cristal != v.p.cristal;
     if (g_hayPantalla && (p.accesos.size() != v.p.accesos.size() || !(p.medidas == v.p.medidas))) {
         if (!desdeEditor) v.base.reset();
         const Caja pedido = v.base.value_or(v.caja);
@@ -328,6 +352,7 @@ bool cambiar(Vivo& v, Valor nuevo, bool desdeEditor = false) {
         if (!v.reducido) v.medidas = v.p.medidas;
     }
     v.encima = -1;
+    if (otroCristal) ponerCristal();
     cargarIconos(v); pintar(v, true); guardarPronto(); arrancarTracker();
     return true;
 }
@@ -380,8 +405,9 @@ void colocarTodo() {
     g_hayPantalla = mon && GetMonitorInfoW(mon, &mi);
     if (!g_hayPantalla) { for (auto& v : g_vivos) for (HWND h : {v->h, v->sombra}) if (h) ShowWindow(h, SW_HIDE); return; }
     GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &x, &y);
-    g_ppp = int(x); g_origen = {mi.rcMonitor.left, mi.rcMonitor.top};
+    g_ppp = int(x); g_origen = {mi.rcMonitor.left, mi.rcMonitor.top}; g_pantalla = mi.rcMonitor;
     g_zona = {mi.rcWork.left - g_origen.x, mi.rcWork.top - g_origen.y, mi.rcWork.right - mi.rcWork.left, mi.rcWork.bottom - mi.rcWork.top};
+    ponerCristal();
     for (auto& v : g_vivos) colocarPanel(*v);
     arrancarTracker();
 }
@@ -685,7 +711,7 @@ void eliminarPanel(int id) {
     Vivo* v = porId(id);   // puede haber cambiado mientras se preguntaba
     if (!v || g_vivos.size() < 2) return;
     cerrarVentanas(*v);
-    std::erase_if(g_vivos, [&](auto& x) { return x.get() == v; });
+    std::erase_if(g_vivos, [&](auto& x) { return x.get() == v; }); ponerCristal();
     guardarYa();
     if (HWND e = editor()) PostMessageW(e, WM_CLOSE, 0, 0);
 }
@@ -715,7 +741,11 @@ void menu(Vivo& v, POINT p, int acceso) {
     AppendMenuW(win, inicioConWindows() == Inicio::Si ? MF_STRING | MF_CHECKED : MF_STRING, OrdenInicio, L"Iniciar con Windows");
     AppendMenuW(win, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(win, MF_STRING, OrdenImportar, L"Importar lo que hay en el escritorio…");
+    HMENU copia = CreatePopupMenu();
+    AppendMenuW(copia, MF_STRING, OrdenCopiar, L"Guardar una copia…");
+    AppendMenuW(copia, MF_STRING, OrdenRestaurar, L"Restaurar una copia…");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_POPUP, reinterpret_cast<UINT_PTR>(copia), L"Copia de seguridad");
     AppendMenuW(m, MF_POPUP, reinterpret_cast<UINT_PTR>(win), L"Windows");
     AppendMenuW(m, MF_STRING, OrdenSalir, L"Salir");
     HWND antes = GetForegroundWindow();
@@ -738,6 +768,8 @@ void menu(Vivo& v, POINT p, int acceso) {
         case OrdenIconos: alternarIconos(); break;
         case OrdenInicio: alternarInicio(); break;
         case OrdenImportar: lanzar(L"--importar"); break;
+        case OrdenCopiar: if (g_pendiente) guardarYa(); lanzar(L"--copia guardar"); break;
+        case OrdenRestaurar: if (g_pendiente) guardarYa(); lanzar(L"--copia restaurar"); break;
         case OrdenAbrir: if (mismo) abrir(*w, acceso); break;
         case OrdenQuitar: if (mismo) quitar(*w, acceso); break;
     }
@@ -870,6 +902,7 @@ void seguirArrastre(Vivo& v, POINT p) {
     v.caja = c; g_arr.movido = true;
     if (!soloMover) { pintar(v, true); return; }
     for (HWND h : {v.h, v.sombra}) if (h) { RECT r; GetWindowRect(h, &r); SetWindowPos(h, nullptr, r.left + mx, r.top + my, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE); }
+    if (v.p.cristal) pintar(v);   // debajo hay otro trozo del fondo
 }
 
 void terminarArrastre() {
@@ -964,6 +997,7 @@ LRESULT CALLBACK procControl(HWND h, UINT msg, WPARAM w, LPARAM l) {
                 case RelojGuardar: if (g_pendiente) guardarYa(); break;
                 case RelojTracker: latido(); break;
                 case RelojApps: repasarIconos(); break;
+                case RelojFondo: if (ponerCristal()) for (auto& v : g_vivos) if (v->p.cristal) pintar(*v); break;
                 case RelojArchivo: recargarDeDisco(false); break;
                 case RelojAviso: if (g_aviso) { DestroyWindow(g_aviso); g_aviso = nullptr; } break;
                 case RelojPapelera:
@@ -1020,6 +1054,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     if (args && n == 3 && !wcscmp(args[1], L"--iconos")) return ponerIconos(!wcscmp(args[2], L"ocultar"));
     if (args && n == 2 && !wcscmp(args[1], L"--importar")) return importarEscritorio();
     if (args && n == 2 && !wcscmp(args[1], L"--restaurar")) return restaurarWindows();
+    if (args && (n == 3 || n == 4) && !wcscmp(args[1], L"--copia")) return copiaDeSeguridad(args[2], n == 4 ? args[3] : L"");
     LocalFree(args);
 
     CreateMutexW(nullptr, TRUE, REPISA_NOMBRE(L"Local\\AppsBy-S.Repisa"));
@@ -1043,20 +1078,29 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     g_avisoPantalla = RegisterPowerSettingNotification(g_control, &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
     poblar(); conectar();
     if (marcado("ocultar_iconos")) lanzar(L"--iconos ocultar");
+    lanzar(L"--copia auto");
 
     // Windows avisa cuando cambia algo en la carpeta de config.json. Es una espera, no un sondeo.
     HANDLE cambios = FindFirstChangeNotificationW(carpeta.c_str(), FALSE, FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_FILE_NAME);
-    DWORD esperas = cambios != INVALID_HANDLE_VALUE ? 1 : 0;
+    if (cambios == INVALID_HANDLE_VALUE) cambios = nullptr;
     for (bool fin = false; !fin;) {
-        if (MsgWaitForMultipleObjectsEx(esperas, &cambios, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE) == WAIT_OBJECT_0 && esperas) {
-            SetTimer(g_control, RelojArchivo, 250, nullptr);
-            if (!FindNextChangeNotification(cambios)) esperas = 0;
+        HANDLE e[2]; DWORD hay = 0;
+        if (cambios) e[hay++] = cambios;
+        if (g_cambioFondo) e[hay++] = g_cambioFondo;
+        if (const DWORD k = MsgWaitForMultipleObjectsEx(hay, e, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE); k < WAIT_OBJECT_0 + hay) {
+            if (e[k] == cambios) {
+                SetTimer(g_control, RelojArchivo, 250, nullptr);
+                if (!FindNextChangeNotification(cambios)) { FindCloseChangeNotification(cambios); cambios = nullptr; }
+            } else if (g_claveFondo) {
+                RegNotifyChangeKeyValue(g_claveFondo, FALSE, REG_NOTIFY_CHANGE_LAST_SET, g_cambioFondo, TRUE);
+                SetTimer(g_control, RelojFondo, 1500, nullptr);
+            }
         }
         for (MSG m; !fin && PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE);) {
             if (m.message == WM_QUIT) fin = true; else { TranslateMessage(&m); DispatchMessageW(&m); }
         }
     }
-    if (cambios != INVALID_HANDLE_VALUE) FindCloseChangeNotification(cambios);
+    if (cambios) FindCloseChangeNotification(cambios);
     g_vivos.clear(); soltarDibujo();
     OleUninitialize();
     return 0;

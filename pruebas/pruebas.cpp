@@ -1,5 +1,7 @@
 #include "../src/distribucion.h"
 #include "../src/json.h"
+#include "../src/base64.h"
+#include "../src/cristal.h"
 #include <cstdio>
 using namespace distribucion;
 
@@ -35,6 +37,13 @@ static void revisar(int n, Tam t, const Medidas& med, int ppp) {
 int main() {
     const Medidas casos[] = {{}, {48, 0, 0, 0, 0, false}, {32, 8, 6, 40, 3, false}, {96, 24, 20, 18, 1, true}, {16, 200, 0, 200, 20, true}, {32, 8, 14, 18, 1, true, 2, Forma::Lista}, {48, 16, 14, 18, 1, true, 1}};
     const Caja zona{0, 0, 1920, 1080};
+    for (int n = 0; n < 300; ++n) { std::string s; for (int i = 0; i < n; ++i) s += char(i * 37 + n); comprobar(deBase64(aBase64(s)) == s, "base64", n); }
+    for (auto malo : {"abc", "a===", "ab=c", "ab!d", "QQ==QQ=="}) comprobar(!deBase64(malo), "base64 no válido");
+    for (auto [w, h] : {std::pair{1920.0, 1080.0}, {800.0, 600.0}, {600.0, 4000.0}, {5000.0, 700.0}}) {
+        const auto s = sitioDelFondo(Ajuste::Rellenar, 1920, 1080, w, h), a = sitioDelFondo(Ajuste::Ajustar, 1920, 1080, w, h);
+        comprobar(s.x <= 1e-6 && s.y <= 1e-6 && s.x + s.w >= 1920 - 1e-6 && s.y + s.h >= 1080 - 1e-6, "rellenar cubre la pantalla", int(w), int(h));
+        comprobar(a.x >= -1e-6 && a.y >= -1e-6 && a.w <= 1920 + 1e-6 && a.h <= 1080 + 1e-6, "ajustar cabe en la pantalla", int(w), int(h));
+    }
     // Icono y nombre de una línea, centrados en vertical, aunque otro nombre ocupe dos.
     for (int lineas : {1, 2}) for (int ppp : {96, 120, 144, 192}) for (int h : {0, 40}) {
         Medidas med; med.lineas = lineas; const auto m = metrica(med, ppp); const int alto = altoPara(1, m) + h;

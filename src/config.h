@@ -17,6 +17,7 @@ struct Panel {
     distribucion::Medidas medidas;
     unsigned fondo = 0x1E2430, colorMarco = 0xFFFFFF;
     double opacidad = 0.72, opacidadMarco = 0.35, opacidadSombra = 0, tamSombra = 18;
+    bool cristal = false;
     std::vector<Acceso> accesos;
     Tipo tipo = Tipo::Accesos;
     // Solo en el Tracker.
@@ -32,7 +33,7 @@ struct Config {
 };
 
 // Claves que forman un estilo reutilizable.
-inline constexpr const char* kClavesEstilo[] = {"fondo", "opacidad", "radio", "marco", "sombra", "icono", "separacion", "margen", "nombres"};
+inline constexpr const char* kClavesEstilo[] = {"fondo", "opacidad", "cristal", "radio", "marco", "sombra", "icono", "separacion", "margen", "nombres"};
 
 enum class Guardado { Bien, Error, CambiadoFuera };
 enum class Lectura { SinCambios, Nueva, Danada };
@@ -42,5 +43,8 @@ void leerGeneral(Config& c);
 Config cargarConfig(const std::wstring& ruta);
 Lectura releer(const std::wstring& ruta, const std::string& conocido, Config& nueva);
 Guardado guardarConfig(Config& c, const std::wstring& ruta);   // escritura atómica; nunca pisa cambios hechos a mano
+bool configValida(const json::Valor& doc);
+unsigned long leerArchivo(const std::wstring& ruta, std::string& s);   // código de error de Windows; 4 MB como mucho
+bool escribirArchivo(const std::wstring& ruta, const std::string& s);  // atómica
 std::wstring ancho(std::string_view utf8);
 std::string estrecho(std::wstring_view s);
