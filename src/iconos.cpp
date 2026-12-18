@@ -4,6 +4,7 @@
 #include <shellapi.h>
 #include <shobjidl.h>
 #include <shlwapi.h>
+#include <wincodec.h>
 #include <wrl/client.h>
 #include <algorithm>
 #pragma comment(lib, "shell32")
@@ -30,6 +31,8 @@ std::wstring expandir(const std::wstring& d) {
 
 bool esWeb(const std::wstring& d) { return !_wcsnicmp(d.c_str(), L"https://", 8) || !_wcsnicmp(d.c_str(), L"http://", 7); }
 bool esPapelera(const std::wstring& d) { return !_wcsicmp(d.c_str(), L"shell:RecycleBinFolder"); }
+
+static bool esEnlace(const std::wstring& r) { return r.size() > 4 && (!_wcsicmp(r.c_str() + r.size() - 4, L".lnk") || !_wcsicmp(r.c_str() + r.size() - 4, L".url")); }
 
 static BITMAPINFO formato(int w, int h) {
     BITMAPINFO b{};
@@ -84,6 +87,69 @@ static bool destinoPerdido(const std::wstring& ruta) {
     return GetFileAttributesW(t) == INVALID_FILE_ATTRIBUTES && (GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND);
 }
 
+// Los accesos arrastrados desde Inicio no llevan ruta, sino el identificador de una app y una copia de dónde
+// estaba su icono, que deja de valer cuando la app se actualiza. Se busca la app tal como está ahora y, si su
+// identificador ha cambiado, por su nombre. Devuelve falso si ya no está.
+static bool appDelEnlace(const std::wstring& ruta, std::wstring& app) {
+    if (!esEnlace(ruta) || _wcsicmp(ruta.c_str() + ruta.size() - 4, L".lnk")) return true;
+    ComPtr<IShellLinkW> l; ComPtr<IPersistFile> a; ComPtr<IShellItem> s, carpeta, padre, ahora; wchar_t t[1024]{}; PIDLIST_ABSOLUTE id = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&l))) || FAILED(l.As(&a)) || FAILED(a->Load(ruta.c_str(), STGM_READ)) ||
+        (l->GetPath(t, 1024, nullptr, SLGP_RAWPATH) == S_OK && t[0]) || l->GetIDList(&id) != S_OK || !id) return true;
+    const HRESULT hr = SHCreateItemFromIDList(id, IID_PPV_ARGS(&s)); CoTaskMemFree(id);
+    int orden = 1;
+    if (FAILED(hr) || FAILED(SHGetKnownFolderItem(FOLDERID_AppsFolder, KF_FLAG_DEFAULT, nullptr, IID_PPV_ARGS(&carpeta))) ||
+        FAILED(s->GetParent(&padre)) || padre->Compare(carpeta.Get(), SICHINT_CANONICAL, &orden) != S_OK) return true;   // no es una app
+    auto texto = [](IShellItem* i, SIGDN tipo) { PWSTR n = nullptr; std::wstring r; if (SUCCEEDED(i->GetDisplayName(tipo, &n))) r = n; CoTaskMemFree(n); return r; };
+    const std::wstring prefijo = L"shell:AppsFolder\\", clave = texto(s.Get(), SIGDN_PARENTRELATIVEPARSING), nombre = texto(s.Get(), SIGDN_NORMALDISPLAY);
+    if (!clave.empty() && SUCCEEDED(SHCreateItemFromParsingName((prefijo + clave).c_str(), nullptr, IID_PPV_ARGS(&ahora)))) { app = prefijo + clave; return true; }
+    ComPtr<IEnumShellItems> e;
+    if (nombre.empty() || FAILED(carpeta->BindToHandler(nullptr, BHID_EnumItems, IID_PPV_ARGS(&e)))) return true;
+    for (ComPtr<IShellItem> x; e->Next(1, &x, nullptr) == S_OK; x.Reset())
+        if (texto(x.Get(), SIGDN_NORMALDISPLAY) == nombre) { app = prefijo + texto(x.Get(), SIGDN_PARENTRELATIVEPARSING); return true; }
+    return false;
+}
+
+// Con algunas escalas de pantalla, Windows da para ciertas apps una hoja en blanco en vez de su icono, sin avisar
+// de ningún error. Cambia un poco con el tamaño, así que se reconoce por ser casi toda clara y sin ningún color.
+// Si una app tiene de verdad un icono blanco, su logotipo también lo es y se deja el icono como está.
+static bool pareceHoja(const Icono& ic) {
+    int visibles = 0, claros = 0;
+    for (const unsigned p : ic.px) {
+        const int a = p >> 24, r = p >> 16 & 255, g = p >> 8 & 255, b = p & 255;
+        if (a <= 20) continue;
+        const int menor = std::min({r, g, b});
+        if (std::max({r, g, b}) - menor > 24) return false;
+        ++visibles; claros += menor * 255 / a > 150;
+    }
+    return visibles && claros * 10 > visibles * 8;
+}
+
+// El logotipo que trae la propia app, recortado a lo que se ve y ajustado al tamaño pedido.
+static bool logotipo(const std::wstring& app, Icono& ic) {
+    static constexpr PROPERTYKEY kCarpeta{{0x9F4C2855, 0x9F79, 0x4B39, {0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3}}, 15},
+        kLogo{{0x86D40B4D, 0x9069, 0x443C, {0x81, 0x9A, 0x2A, 0x54, 0x09, 0x0D, 0xCC, 0xEC}}, 12};
+    ComPtr<IShellItem2> s; PWSTR c = nullptr, l = nullptr; std::wstring ruta;
+    if (SUCCEEDED(SHCreateItemFromParsingName(app.c_str(), nullptr, IID_PPV_ARGS(&s))) && SUCCEEDED(s->GetString(kCarpeta, &c)) && SUCCEEDED(s->GetString(kLogo, &l))) ruta = std::wstring(c) + L"\\" + l;
+    CoTaskMemFree(c); CoTaskMemFree(l);
+    ComPtr<IWICImagingFactory> w; ComPtr<IWICBitmapDecoder> d; ComPtr<IWICBitmapFrameDecode> m; ComPtr<IWICFormatConverter> k; UINT an = 0, al = 0;
+    if (ruta.empty() || FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&w))) ||
+        FAILED(w->CreateDecoderFromFilename(ruta.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &d)) || FAILED(d->GetFrame(0, &m)) ||
+        FAILED(w->CreateFormatConverter(&k)) || FAILED(k->Initialize(m.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom)) ||
+        FAILED(k->GetSize(&an, &al)) || !an || !al || an > 2048 || al > 2048) return false;
+    std::vector<unsigned> t(size_t(an) * al);
+    if (FAILED(k->CopyPixels(nullptr, an * 4, UINT(t.size() * 4), reinterpret_cast<BYTE*>(t.data())))) return false;
+    int x0 = int(an), y0 = int(al), x1 = -1, y1 = -1;
+    for (int y = 0; y < int(al); ++y) for (int x = 0; x < int(an); ++x) if (t[size_t(y) * an + x] >> 24 > 8) { x0 = std::min(x0, x); x1 = std::max(x1, x); y0 = std::min(y0, y); y1 = std::max(y1, y); }
+    if (x1 < 0) return false;
+    const int lado = std::max(x1 - x0, y1 - y0) + 1, ox = (lado - (x1 - x0 + 1)) / 2, oy = (lado - (y1 - y0 + 1)) / 2;
+    std::vector<unsigned> q(size_t(lado) * lado, 0);
+    for (int y = y0; y <= y1; ++y) for (int x = x0; x <= x1; ++x) q[size_t(y - y0 + oy) * lado + x - x0 + ox] = t[size_t(y) * an + x];
+    ComPtr<IWICBitmap> b; ComPtr<IWICBitmapScaler> e; std::vector<unsigned> r(ic.px.size());
+    if (FAILED(w->CreateBitmapFromMemory(lado, lado, GUID_WICPixelFormat32bppPBGRA, lado * 4, UINT(q.size() * 4), reinterpret_cast<BYTE*>(q.data()), &b)) || FAILED(w->CreateBitmapScaler(&e)) ||
+        FAILED(e->Initialize(b.Get(), ic.lado, ic.lado, WICBitmapInterpolationModeFant)) || FAILED(e->CopyPixels(nullptr, ic.lado * 4, UINT(r.size() * 4), reinterpret_cast<BYTE*>(r.data())))) return false;
+    ic.px = std::move(r); return true;
+}
+
 Icono cargarIcono(const std::wstring& destino, int lado) {
     Icono ic; ic.destino = destino; ic.lado = lado; ic.px.assign(size_t(lado) * lado, 0);
     std::wstring ruta = expandir(destino);
@@ -93,18 +159,32 @@ Icono cargarIcono(const std::wstring& destino, int lado) {
     }
     ComPtr<IShellItemImageFactory> f;
     if (ruta.empty() || FAILED(SHCreateItemFromParsingName(ruta.c_str(), nullptr, IID_PPV_ARGS(&f)))) {
-        ic.existe = false; generico(ic); return ic;
+        ic.existe = ic.seguro = false; generico(ic); return ic;
     }
+    std::wstring app;
+    if (!appDelEnlace(ruta, app)) { ic.existe = ic.seguro = false; generico(ic); return ic; }
+    if (!app.empty()) { ComPtr<IShellItemImageFactory> g; if (SUCCEEDED(SHCreateItemFromParsingName(app.c_str(), nullptr, IID_PPV_ARGS(&g)))) f = g; }
     HBITMAP bmp = nullptr;
     bool ok = SUCCEEDED(f->GetImage({lado, lado}, SIIGBF_ICONONLY, &bmp)) && copiar(bmp, ic);
     if (bmp) DeleteObject(bmp);
-    if (!ok) generico(ic);
+    if (ok && pareceHoja(ic)) {
+        if (app.empty() && destino.starts_with(L"shell:AppsFolder\\")) app = destino;
+        Icono otro = ic; HBITMAP mini = nullptr;
+        if (!app.empty() && logotipo(app, otro) && !pareceHoja(otro)) ic.px = std::move(otro.px);
+        else if (!app.empty()) {   // sin logotipo grande: la miniatura que da Windows, aunque sea más pequeña
+            std::fill(otro.px.begin(), otro.px.end(), 0);
+            if (SUCCEEDED(f->GetImage({lado, lado}, SIIGBF_RESIZETOFIT, &mini)) && copiar(mini, otro) && !pareceHoja(otro)) ic.px = std::move(otro.px);
+            if (mini) DeleteObject(mini);
+        }
+    }
+    if (!ok) { ic.seguro = false; generico(ic); }
     ic.existe = !destinoPerdido(ruta);
     return ic;
 }
 
 int abrirDestino(const std::wstring& destino) {
-    const std::wstring d = expandir(destino);
+    std::wstring d = expandir(destino), app;
+    if (!esWeb(destino) && appDelEnlace(d, app) && !app.empty()) d = app;
     if (esWeb(destino)) return INT_PTR(ShellExecuteW(nullptr, L"open", destino.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) > 32 ? 0 : 1;
     PIDLIST_ABSOLUTE id = nullptr; SFGAOF tipo = 0;
     if (FAILED(SHParseDisplayName(d.c_str(), nullptr, &id, SFGAO_FOLDER | SFGAO_FILESYSTEM, &tipo))) {
@@ -135,7 +215,6 @@ std::wstring nombreBonito(std::wstring n) {
     return n;
 }
 
-static bool esEnlace(const std::wstring& r) { return r.size() > 4 && (!_wcsicmp(r.c_str() + r.size() - 4, L".lnk") || !_wcsicmp(r.c_str() + r.size() - 4, L".url")); }
 
 static bool leerPequeno(const std::wstring& ruta, std::string& s) {
     HANDLE h = CreateFileW(ruta.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr); if (h == INVALID_HANDLE_VALUE) return false;

@@ -6,6 +6,7 @@ struct Icono {
     std::wstring destino;
     int lado = 0;
     std::vector<unsigned> px;   // BGRA con alfa premultiplicado
+    bool seguro = true;         // falso si Windows no dio su icono: conviene volver a pedirlo
     bool existe = true;         // falso si el destino ya no está: se pinta atenuado
 };
 

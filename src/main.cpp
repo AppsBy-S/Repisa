@@ -33,8 +33,8 @@ namespace {
 
 constexpr wchar_t kClaseSombra[] = L"RepisaSombra", kClaseGuia[] = L"RepisaGuia", kClaseAviso[] = L"RepisaAviso";
 constexpr unsigned kAcento = 0x4CC2FF;
-constexpr UINT WM_PAPELERA = WM_APP + 1;
-enum Reloj : UINT_PTR { RelojColocar = 1, RelojRepaso, RelojConectar, RelojPapelera, RelojGuardar, RelojArchivo, RelojAviso, RelojTracker };
+constexpr UINT WM_PAPELERA = WM_APP + 1, WM_APPS = WM_APP + 2;
+enum Reloj : UINT_PTR { RelojColocar = 1, RelojRepaso, RelojConectar, RelojPapelera, RelojGuardar, RelojArchivo, RelojAviso, RelojTracker, RelojApps };
 enum Orden : UINT { OrdenEditar = 1, OrdenPersonalizar, OrdenNuevo, OrdenEliminar, OrdenSalir, OrdenAbrir, OrdenQuitar, OrdenNuevoArchivos, OrdenNuevoTracker, OrdenSiempre, OrdenAlPulsar, OrdenIconos, OrdenInicio, OrdenImportar };
 
 struct Vivo {
@@ -55,7 +55,7 @@ UINT g_barraCreada;
 std::wstring g_ruta, g_exe;
 Config g_cfg;
 std::vector<std::unique_ptr<Vivo>> g_vivos;
-ULONG g_avisoPapelera = 0;
+ULONG g_avisoPapelera = 0, g_avisoApps = 0;
 int g_reintentos = 0;
 bool g_edicion = false, g_pendiente = false;
 
@@ -76,6 +76,18 @@ bool marcado(const char* clave) { auto v = g_cfg.doc.buscar(clave); return v && 
 bool esTracker(const Vivo& v) { return v.p.tipo == Tipo::Tracker; }
 
 Vivo* porId(int id) { for (auto& v : g_vivos) if (v->p.id == id) return v.get(); return nullptr; }
+
+// Los nombres que ocupan dos líneas necesitan más alto. No depende de la escala.
+Panel interpretar(const Valor& j) {
+    Panel p = leerPanel(j); ComPtr<IDWriteTextFormat> f; IDWriteFactory* dw = fabricaTexto();
+    if (p.medidas.forma != Forma::Cuadricula || !dw || FAILED(dw->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 12, L"es-ES", &f))) return p;
+    p.medidas.lineas = 1;
+    for (auto& a : p.accesos) {
+        ComPtr<IDWriteTextLayout> l; DWRITE_TEXT_METRICS m{};
+        if (SUCCEEDED(dw->CreateTextLayout(a.nombre.c_str(), UINT32(a.nombre.size()), f.Get(), float(std::max(p.medidas.icono, kAnchoNombre)), 1000, &l)) && SUCCEEDED(l->GetMetrics(&m)) && m.lineCount > 1) p.medidas.lineas = 2;
+    }
+    return p;
+}
 HWND editor() { return FindWindowW(kClaseEditor, nullptr); }
 
 // ---------------------------------------------------------------- Avisos breves
@@ -172,7 +184,7 @@ void textos(const Vivo& v, ID2D1RenderTarget* rt, ID2D1SolidColorBrush* pincel, 
     for (int i = 0; i < int(v.celdas.size()); ++i) {
         const auto& c = v.celdas[i];
         if (lista) { const int x = m.icono + px(kHuecoNombreLista, g_ppp); escribir(p.accesos[i].nombre, float(c.x + x), float(c.y), float(c.w - x), float(c.h), v.iconos[i].existe ? 1.0f : 0.5f); }
-        else escribir(p.accesos[i].nombre, float(c.x), float(c.y + m.icono + px(kHuecoNombre, g_ppp)), float(c.w), float(kAltoNombre * e), v.iconos[i].existe ? 1.0f : 0.5f);
+        else escribir(p.accesos[i].nombre, float(c.x), float(c.y + m.icono + px(kHuecoNombre, g_ppp)), float(c.w), float(kAltoLinea * v.medidas.lineas * e), v.iconos[i].existe ? 1.0f : 0.5f);
     }
 }
 
@@ -259,6 +271,19 @@ void cargarIconos(Vivo& v) {
     }
 }
 
+// Vuelve a pedir los iconos a Windows. Si ahora no da uno que ya teníamos, se conserva.
+void repasarIconos() {
+    for (auto& v : g_vivos) {
+        bool cambia = false;
+        for (auto& i : v->iconos) {
+            Icono n = cargarIcono(i.destino, i.lado);
+            if (!n.seguro && i.seguro && n.existe) continue;
+            cambia = cambia || n.px != i.px || n.existe != i.existe; i = std::move(n);
+        }
+        if (cambia) pintar(*v);
+    }
+}
+
 void guardarYa() {
     KillTimer(g_control, RelojGuardar); g_pendiente = false;
     Valor l = Valor::vacia();
@@ -288,7 +313,7 @@ void ponerCaja(Vivo& v, Caja c) {
 // Único camino para cambiar el contenido o el aspecto de un panel. El panel crece lo justo;
 // si no cabe en la pantalla, no cambia nada y sale un aviso.
 bool cambiar(Vivo& v, Valor nuevo, bool desdeEditor = false) {
-    Panel p = leerPanel(nuevo);
+    Panel p = interpretar(nuevo);
     if (g_hayPantalla && (p.accesos.size() != v.p.accesos.size() || !(p.medidas == v.p.medidas))) {
         if (!desdeEditor) v.base.reset();
         const Caja pedido = v.base.value_or(v.caja);
@@ -534,10 +559,16 @@ void conectar() {
     }
     g_reintentos = 0;
     if (g_avisoPapelera) SHChangeNotifyDeregister(g_avisoPapelera);
-    g_avisoPapelera = 0; PIDLIST_ABSOLUTE id = nullptr;
+    if (g_avisoApps) SHChangeNotifyDeregister(g_avisoApps);
+    g_avisoPapelera = g_avisoApps = 0; PIDLIST_ABSOLUTE id = nullptr;
     if (SUCCEEDED(SHGetKnownFolderIDList(FOLDERID_RecycleBinFolder, 0, nullptr, &id))) {
         SHChangeNotifyEntry en{id, TRUE};
         g_avisoPapelera = SHChangeNotifyRegister(g_control, SHCNRF_ShellLevel | SHCNRF_NewDelivery, SHCNE_CREATE | SHCNE_DELETE | SHCNE_MKDIR | SHCNE_RMDIR | SHCNE_UPDATEDIR | SHCNE_UPDATEITEM | SHCNE_UPDATEIMAGE, WM_PAPELERA, 1, &en);
+        CoTaskMemFree(id);
+    }
+    if (!g_avisoApps && SUCCEEDED(SHGetKnownFolderIDList(FOLDERID_Desktop, 0, nullptr, &id))) {   // apps instaladas, actualizadas o quitadas
+        SHChangeNotifyEntry en{id, FALSE};
+        g_avisoApps = SHChangeNotifyRegister(g_control, SHCNRF_ShellLevel | SHCNRF_NewDelivery, SHCNE_ASSOCCHANGED, WM_APPS, 1, &en);
         CoTaskMemFree(id);
     }
     colocarTodo();
@@ -547,7 +578,7 @@ void poblar() {
     std::vector<std::pair<int, EstadoTracker>> antes;   // el historial sobrevive a la recarga
     for (auto& v : g_vivos) { cerrarVentanas(*v); if (esTracker(*v)) antes.emplace_back(v->p.id, std::move(v->estado)); }
     g_vivos.clear();
-    for (auto& j : g_cfg.doc.buscar("paneles")->lista) { auto v = std::make_unique<Vivo>(); v->json = j; v->p = leerPanel(j); for (auto& [id, e] : antes) if (id == v->p.id) v->estado = std::move(e); g_vivos.push_back(std::move(v)); }
+    for (auto& j : g_cfg.doc.buscar("paneles")->lista) { auto v = std::make_unique<Vivo>(); v->json = j; v->p = interpretar(j); for (auto& [id, e] : antes) if (id == v->p.id) v->estado = std::move(e); g_vivos.push_back(std::move(v)); }
 }
 
 // Alguien ha cambiado config.json con otro programa: se aplica al momento.
@@ -612,7 +643,7 @@ bool nuevoPanel(const Vivo& modelo, Tipo tipo, Valor accesos = Valor::vacia()) {
         Valor t; t.poner("siempre", true); t.poner("cada", 2); t.poner("orden", "cpu"); t.poner("texto", 12); t.poner("acento", "#FC4D0A");
         j.poner("tipo", "tracker"); j.poner("tracker", std::move(t)); j.poner("fondo", "#000000"); j.poner("opacidad", 70);
     }
-    auto v = std::make_unique<Vivo>(); v->json = std::move(j); v->p = leerPanel(v->json);
+    auto v = std::make_unique<Vivo>(); v->json = std::move(j); v->p = interpretar(v->json);
     const auto m = metrica(v->p.medidas, g_ppp);
     Caja c{0, 0, std::min(g_zona.w, anchoPara(tipo == Tipo::Accesos ? 2 : 1, m)), std::min(g_zona.h, altoPara(tipo == Tipo::Archivos ? 4 : 1, m))};
     if (tipo == Tipo::Tracker) c = {0, 0, std::min(g_zona.w, px(400, g_ppp)), std::min(g_zona.h, px(460, g_ppp))};
@@ -851,7 +882,7 @@ void terminarArrastre() {
         if (otro) {   // soltado sobre otro panel: pasa allí, si cabe
             Valor x = accesosDe(v->json)->lista[acceso], j = otro->json; accesosDe(j)->lista.push_back(x);
             if (cambiar(*otro, std::move(j))) { avisarEditor(*otro); quitar(*v, acceso); }
-            else { v->json = std::move(antes); v->p = leerPanel(v->json); cargarIconos(*v); pintar(*v); }
+            else { v->json = std::move(antes); v->p = interpretar(v->json); cargarIconos(*v); pintar(*v); }
             guardarYa(); return;
         }
         pintar(*v);
@@ -923,6 +954,7 @@ LRESULT CALLBACK procControl(HWND h, UINT msg, WPARAM w, LPARAM l) {
         case WM_DISPLAYCHANGE: case WM_DPICHANGED: programarColocacion(); return 0;
         case WM_SETTINGCHANGE: if (w == SPI_SETWORKAREA || w == SPI_SETDESKWALLPAPER) programarColocacion(); return 0;
         case WM_PAPELERA: SetTimer(h, RelojPapelera, 300, nullptr); return 0;
+        case WM_APPS: SetTimer(h, RelojApps, 3000, nullptr); return 0;   // suelen llegar varios seguidos
         case WM_TIMER:
             KillTimer(h, w);
             switch (w) {
@@ -931,6 +963,7 @@ LRESULT CALLBACK procControl(HWND h, UINT msg, WPARAM w, LPARAM l) {
                 case RelojConectar: conectar(); break;
                 case RelojGuardar: if (g_pendiente) guardarYa(); break;
                 case RelojTracker: latido(); break;
+                case RelojApps: repasarIconos(); break;
                 case RelojArchivo: recargarDeDisco(false); break;
                 case RelojAviso: if (g_aviso) { DestroyWindow(g_aviso); g_aviso = nullptr; } break;
                 case RelojPapelera:
@@ -960,6 +993,7 @@ LRESULT CALLBACK procControl(HWND h, UINT msg, WPARAM w, LPARAM l) {
             if (g_pendiente) guardarYa();
             if (marcado("ocultar_iconos") && !marcado("iconos_ya_ocultos")) lanzar(L"--iconos mostrar");
             if (g_avisoPapelera) SHChangeNotifyDeregister(g_avisoPapelera);
+            if (g_avisoApps) SHChangeNotifyDeregister(g_avisoApps);
             pararTracker(); WTSUnRegisterSessionNotification(h); if (g_avisoPantalla) UnregisterPowerSettingNotification(g_avisoPantalla);
             if (HWND e = editor()) PostMessageW(e, WM_CLOSE, 0, 0);
             for (auto& v : g_vivos) cerrarVentanas(*v);

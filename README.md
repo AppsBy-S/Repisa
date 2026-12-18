@@ -24,6 +24,8 @@ Ejecuta las pruebas y deja el programa en `salida\Repisa.exe`. Con `compilar.bat
 
 El panel crece lo justo para que quepan todos los iconos. Si no puede crecer más en la pantalla, rechaza el cambio y muestra un aviso.
 
+Un acceso aparece atenuado cuando su programa ya no está. Si Windows no da el icono de una app (pasa con algunas a escala 125 %), se usa el logotipo que trae la propia app; y si la app se actualizó y su acceso quedó antiguo, se busca por su nombre.
+
 ### Sustituir los iconos de Windows
 
 Clic derecho en un panel, «Windows»:

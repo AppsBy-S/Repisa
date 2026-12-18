@@ -18,17 +18,18 @@ enum class Forma { Cuadricula, Lista, Monitor };
 struct Medidas {
     double icono = 48, separacion = 16, margen = 14, radio = 18, marco = 1;
     bool nombres = true;
+    int lineas = 2;      // las que ocupa el nombre más largo; se calcula, no se guarda
     Forma forma = Forma::Cuadricula;
     double texto = 12;   // solo en el monitor
     bool operator==(const Medidas&) const = default;
 };
 
 // Medidas ya convertidas a píxeles de la pantalla.
-struct Metrica { int icono = 48, celdaW = 48, celdaH = 48, sep = 16, margen = 14; };
+struct Metrica { int icono = 48, celdaW = 48, celdaH = 48, sep = 16, margen = 14, arriba = 0; };
 
 inline int px(double v, int ppp) { return static_cast<int>(std::lround(v * ppp / 96.0)); }
 
-inline constexpr double kAnchoNombre = 76, kAltoNombre = 32, kHuecoNombre = 4;
+inline constexpr double kAnchoNombre = 76, kAltoLinea = 16, kHuecoNombre = 4;
 inline constexpr double kAnchoNombreLista = 150, kAltoNombreLista = 20, kHuecoNombreLista = 8;
 inline constexpr double kAnchoMonitor = 29, kAltoMonitor = 21;   // en tamaños de letra
 
@@ -36,7 +37,10 @@ inline Metrica metrica(const Medidas& m, int ppp) {
     Metrica r;
     r.icono = std::max(8, px(m.icono, ppp));
     r.celdaW = m.nombres ? std::max(r.icono, px(kAnchoNombre, ppp)) : r.icono;
-    r.celdaH = r.icono + (m.nombres ? px(kHuecoNombre + kAltoNombre, ppp) : 0);
+    r.celdaH = r.icono + (m.nombres ? px(kHuecoNombre + kAltoLinea * m.lineas, ppp) : 0);
+    // Casi todos los nombres ocupan una línea. Si alguno ocupa dos, se añade arriba el mismo hueco que
+    // queda abajo en los demás; si no, los iconos se verían subidos.
+    if (m.nombres && m.forma == Forma::Cuadricula) r.arriba = px(kAltoLinea * (m.lineas - 1), ppp);
     if (m.forma == Forma::Lista) {
         r.celdaW = r.icono + (m.nombres ? px(kHuecoNombreLista + kAnchoNombreLista, ppp) : 0);
         r.celdaH = m.nombres ? std::max(r.icono, px(kAltoNombreLista, ppp)) : r.icono;
@@ -49,10 +53,10 @@ inline Metrica metrica(const Medidas& m, int ppp) {
 }
 
 inline int anchoPara(int columnas, const Metrica& m) { return 2 * m.margen + columnas * m.celdaW + (columnas - 1) * m.sep; }
-inline int altoPara(int filas, const Metrica& m) { return 2 * m.margen + filas * m.celdaH + (filas - 1) * m.sep; }
+inline int altoPara(int filas, const Metrica& m) { return 2 * m.margen + m.arriba + filas * m.celdaH + (filas - 1) * m.sep; }
 inline int filasPara(int n, int columnas) { return (n + columnas - 1) / columnas; }
 inline int columnasEn(int w, const Metrica& m) { return std::max(0, (w - 2 * m.margen + m.sep) / (m.celdaW + m.sep)); }
-inline int filasEn(int h, const Metrica& m) { return std::max(0, (h - 2 * m.margen + m.sep) / (m.celdaH + m.sep)); }
+inline int filasEn(int h, const Metrica& m) { return std::max(0, (h - 2 * m.margen - m.arriba + m.sep) / (m.celdaH + m.sep)); }
 
 // Un panel vacío reserva el hueco de un acceso.
 inline int efectivos(int n) { return std::max(1, n); }
@@ -80,7 +84,7 @@ inline std::vector<Caja> distribuir(int n, Tam t, const Metrica& m) {
     for (int i = 0; i < n; ++i) {
         const int c = i % mejor, f = i / mejor;
         r.push_back({m.margen + sobraW * (c + 1) / (mejor + 1) + c * (m.celdaW + m.sep),
-                     m.margen + sobraH * (f + 1) / (filas + 1) + f * (m.celdaH + m.sep), m.celdaW, m.celdaH});
+                     m.margen + m.arriba + sobraH * (f + 1) / (filas + 1) + f * (m.celdaH + m.sep), m.celdaW, m.celdaH});
     }
     return r;
 }

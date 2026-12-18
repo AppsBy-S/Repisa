@@ -33,8 +33,15 @@ static void revisar(int n, Tam t, const Medidas& med, int ppp) {
 }
 
 int main() {
-    const Medidas casos[] = {{}, {48, 0, 0, 0, 0, false}, {32, 8, 6, 40, 3, false}, {96, 24, 20, 18, 1, true}, {16, 200, 0, 200, 20, true}, {32, 8, 14, 18, 1, true, Forma::Lista}};
+    const Medidas casos[] = {{}, {48, 0, 0, 0, 0, false}, {32, 8, 6, 40, 3, false}, {96, 24, 20, 18, 1, true}, {16, 200, 0, 200, 20, true}, {32, 8, 14, 18, 1, true, 2, Forma::Lista}, {48, 16, 14, 18, 1, true, 1}};
     const Caja zona{0, 0, 1920, 1080};
+    // Icono y nombre de una línea, centrados en vertical, aunque otro nombre ocupe dos.
+    for (int lineas : {1, 2}) for (int ppp : {96, 120, 144, 192}) for (int h : {0, 40}) {
+        Medidas med; med.lineas = lineas; const auto m = metrica(med, ppp); const int alto = altoPara(1, m) + h;
+        const auto v = distribuir(4, {anchoPara(4, m), alto}, m); const int fin = v[0].y + m.icono + px(kHuecoNombre + kAltoLinea, ppp);
+        comprobar(std::abs(v[0].y - (alto - fin)) <= 2, "centrado en vertical", lineas, ppp, v[0].y - (alto - fin));
+        comprobar(std::abs(v[0].x - (anchoPara(4, m) - v[3].x - v[3].w)) <= 1, "centrado en horizontal", lineas, ppp);
+    }
     for (auto& med : casos) for (int ppp : {96, 120, 144, 168, 192, 240, 288}) {
         const auto m = metrica(med, ppp);
         for (int n = 0; n <= 30; ++n) {
