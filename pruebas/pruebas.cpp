@@ -33,7 +33,7 @@ static void revisar(int n, Tam t, const Medidas& med, int ppp) {
 }
 
 int main() {
-    const Medidas casos[] = {{}, {48, 0, 0, 0, 0, false}, {32, 8, 6, 40, 3, false}, {96, 24, 20, 18, 1, true}, {16, 200, 0, 200, 20, true}};
+    const Medidas casos[] = {{}, {48, 0, 0, 0, 0, false}, {32, 8, 6, 40, 3, false}, {96, 24, 20, 18, 1, true}, {16, 200, 0, 200, 20, true}, {32, 8, 14, 18, 1, true, Forma::Lista}};
     const Caja zona{0, 0, 1920, 1080};
     for (auto& med : casos) for (int ppp : {96, 120, 144, 168, 192, 240, 288}) {
         const auto m = metrica(med, ppp);

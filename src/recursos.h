@@ -20,6 +20,8 @@
 #define IDC_ICONO 226
 #define IDC_SEPARACION 227
 #define IDC_MARGEN 228
+#define IDC_TEXTO_TAM 229
+#define IDC_INTERVALO 230
 
 #define IDC_LISTA 260
 #define IDC_APP 261
@@ -37,6 +39,12 @@
 #define IDC_ELIMINAR 273
 #define IDC_UNCLIC 274
 #define IDC_GUIAS 275
+
+#define IDD_TRACKER 106
+#define IDC_SIEMPRE 290
+#define IDC_ALPULSAR 291
+#define IDC_ACENTO 292
+#define IDC_ORDEN 293
 
 #define IDC_TEXTO1 280
 #define IDC_TEXTO2 281

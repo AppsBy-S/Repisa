@@ -1,8 +1,11 @@
 #pragma once
 #include "distribucion.h"
 #include "json.h"
+#include "metricas.h"
 #include <string>
 #include <vector>
+
+enum class Tipo { Accesos, Archivos, Tracker };
 
 struct Acceso { std::wstring nombre, destino; };
 
@@ -15,6 +18,10 @@ struct Panel {
     unsigned fondo = 0x1E2430, colorMarco = 0xFFFFFF;
     double opacidad = 0.72, opacidadMarco = 0.35, opacidadSombra = 0, tamSombra = 18;
     std::vector<Acceso> accesos;
+    Tipo tipo = Tipo::Accesos;
+    // Solo en el Tracker.
+    bool siempre = true;            // si no, se actualiza al pulsarlo
+    int intervalo = 2; double texto = 12; unsigned acento = 0xFC4D0A; Columna orden = Columna::Cpu;
 };
 
 struct Config {

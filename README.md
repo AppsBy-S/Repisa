@@ -2,7 +2,7 @@
 
 Paneles flotantes de accesos directos para el escritorio de Windows 11. Nativo (C++20 y Win32), un solo `.exe`, sin instalación, sin red y sin telemetría.
 
-**Estado: fase 2.** Varios paneles, editor visual, arrastrar y soltar y estilos. No oculta los iconos de Windows ni toca el registro o el arranque.
+**Estado: fase 2, con paneles Tracker y Archivos.** Varios paneles, editor visual, arrastrar y soltar y estilos. No oculta los iconos de Windows ni toca el registro o el arranque.
 
 ## Compilar
 
@@ -18,11 +18,24 @@ Ejecuta las pruebas y deja el programa en `salida\Repisa.exe`. Con `compilar.bat
 
 - **Abrir:** doble clic en un icono (o un clic, si lo eliges en el editor).
 - **Añadir:** arrastra al panel programas, accesos directos, archivos, carpetas o enlaces del navegador. El original no se mueve. De los `.lnk` y `.url` se guarda una copia en `accesos\`, que no se borra al quitar el acceso.
-- **Clic derecho en un panel:** Modo edición, Personalizar, Nuevo panel, Eliminar panel y Salir.
+- **Clic derecho en un panel:** Modo edición, Personalizar, nuevos paneles (de accesos, de archivos o Tracker), Eliminar panel y Salir.
 - **Modo edición:** arrastra el fondo para mover el panel y los bordes para cambiar su tamaño; arrastra un icono para reordenarlo o llevarlo a otro panel; pulsa la × para quitarlo. Con Alt pulsado no se alinea con las guías.
 - **Personalizar:** colores, opacidad, esquinas, marco, sombra, iconos, accesos y estilos. Los cambios se ven al momento.
 
 El panel crece lo justo para que quepan todos los iconos. Si no puede crecer más en la pantalla, rechaza el cambio y muestra un aviso.
+
+### Panel de archivos
+
+Muestra accesos a archivos concretos en una lista, con el icono y el nombre al lado. Se usa igual que los demás: arrastra los archivos al panel.
+
+### Tracker
+
+Muestra el consumo del equipo: CPU con su gráfica y una barra por hilo, RAM, GPU, disco, red y la lista de apps, con sus procesos agrupados. Al pulsar un título (CPU, RAM, GPU o E/S) se ordena por esa columna. Solo lee datos: no cierra programas ni necesita permisos de administrador.
+
+- **Siempre actualizado:** lee los datos cada 1 a 10 segundos (2 por defecto). Deja de leerlos si otras ventanas tapan el panel entero, se apaga la pantalla o se bloquea la sesión.
+- **Actualizar al pulsar:** solo mide al hacer clic en el panel. El resto del tiempo no gasta nada.
+
+Se elige con clic derecho en el panel o en «Personalizar…». La lista enseña las apps que caben y dice cuántas quedan fuera. «E/S» es todo lo que la app lee y escribe, no solo en el disco. La red se muestra solo en total.
 
 ## config.json
 
@@ -42,6 +55,8 @@ Está junto al `.exe`; si no existe, se crea. Puedes editarlo con el programa en
 | `sombra` | `opacidad` y `tamano` |
 | `icono`, `separacion`, `margen` | Medidas a escala 100 % |
 | `nombres` | `true` o `false` |
+| `tipo` | `archivos` o `tracker`. Sin esta clave es un panel de accesos |
+| `tracker` | `siempre` (`true` o `false`), `cada` (segundos), `orden` (`cpu`, `ram`, `gpu` o `es`), `texto` y `acento` (color de las gráficas) |
 | `accesos` | Lista de `nombre` y `destino` |
 
 `destino` admite rutas de archivos, carpetas, programas y `.lnk`, variables como `%windir%`, y direcciones del sistema: `shell:RecycleBinFolder`, `shell:Desktop` o `shell:AppsFolder\<AUMID>` para apps de Microsoft Store. También admite webs (`https://…`) y rutas relativas a la carpeta del programa.
@@ -69,6 +84,18 @@ Limitaciones:
 ## Procesos
 
 El editor y la apertura de accesos se ejecutan en procesos aparte del mismo `.exe`, que terminan al acabar y devuelven toda su memoria.
+
+## Resultados del Tracker
+
+Medidos el 18-12-2026 en un equipo de 16 hilos con unos 200 procesos, durante 2 minutos cada modo.
+
+| Criterio | Siempre actualizado, cada 2 s y a la vista | Actualizar al pulsar, sin pulsar |
+|---|---|---|
+| CPU | 812 ms: 0,04 % del equipo (0,7 % de un hilo) | 0 ms |
+| GPU | 0,1 s de uso, menos del 0,1 % | Sin uso |
+| RAM privada | 19,6 MB | 14,4 MB |
+
+Con el panel tapado, el gasto baja de unos 20 a 0,3 millones de ciclos por segundo. Con 4 hilos ocupados de 16 marca 24,9 %, y la RAM por app coincide con los contadores de Windows. El bloqueo de la sesión se ha probado con un aviso simulado; el apagado de la pantalla no se ha probado.
 
 ## Resultados de la fase 2
 

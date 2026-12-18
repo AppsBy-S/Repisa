@@ -19,17 +19,18 @@ using Microsoft::WRL::ComPtr;
 namespace {
 
 HINSTANCE g_inst;
-HWND g_dlg, g_pag[3];
+HWND g_dlg, g_pag[4];   // Aspecto, Accesos, Estilos y Tracker (que ocupa la pestaña de Accesos)
 int g_id = 0;
 Valor g_panel, g_raiz;
 bool g_rellenando = false;
 
-struct Barra { int id; const char *grupo, *clave; int min, max, defecto; const wchar_t* unidad; };
+struct Barra { int pagina, id; const char *grupo, *clave; int min, max, defecto; const wchar_t* unidad; };
 constexpr Barra kBarras[] = {
-    {IDC_OPACIDAD, nullptr, "opacidad", 0, 100, 72, L" %"}, {IDC_RADIO, nullptr, "radio", 0, 60, 18, L""},
-    {IDC_MARCO_GROSOR, "marco", "grosor", 0, 12, 1, L""}, {IDC_MARCO_OPACIDAD, "marco", "opacidad", 0, 100, 35, L" %"},
-    {IDC_SOMBRA_OPACIDAD, "sombra", "opacidad", 0, 100, 0, L" %"}, {IDC_SOMBRA_TAM, "sombra", "tamano", 4, 60, 18, L""},
-    {IDC_ICONO, nullptr, "icono", 16, 128, 48, L" px"}, {IDC_SEPARACION, nullptr, "separacion", 0, 80, 16, L" px"}, {IDC_MARGEN, nullptr, "margen", 0, 80, 14, L" px"},
+    {0, IDC_OPACIDAD, nullptr, "opacidad", 0, 100, 72, L" %"}, {0, IDC_RADIO, nullptr, "radio", 0, 60, 18, L""},
+    {0, IDC_MARCO_GROSOR, "marco", "grosor", 0, 12, 1, L""}, {0, IDC_MARCO_OPACIDAD, "marco", "opacidad", 0, 100, 35, L" %"},
+    {0, IDC_SOMBRA_OPACIDAD, "sombra", "opacidad", 0, 100, 0, L" %"}, {0, IDC_SOMBRA_TAM, "sombra", "tamano", 4, 60, 18, L""},
+    {0, IDC_ICONO, nullptr, "icono", 16, 128, 48, L" px"}, {0, IDC_SEPARACION, nullptr, "separacion", 0, 80, 16, L" px"}, {0, IDC_MARGEN, nullptr, "margen", 0, 80, 14, L" px"},
+    {3, IDC_INTERVALO, "tracker", "cada", 1, 10, 2, L" s"}, {3, IDC_TEXTO_TAM, "tracker", "texto", 9, 24, 12, L" px"},
 };
 
 HWND de(int pagina, int id) { return GetDlgItem(g_pag[pagina], id); }
@@ -69,7 +70,11 @@ Valor* estilos() {
     return g_raiz.buscar("estilos");
 }
 
-void ponerTextoBarra(const Barra& b, int v) { SetWindowTextW(de(0, b.id + 20), (std::to_wstring(v) + b.unidad).c_str()); }
+constexpr const char* kOrdenes[] = {"cpu", "ram", "gpu", "es"};
+unsigned colorDe(int id) { const Panel p = leerPanel(g_panel); return id == IDC_FONDO ? p.fondo : id == IDC_ACENTO ? p.acento : p.colorMarco; }
+void colocarPaginas();
+
+void ponerTextoBarra(const Barra& b, int v) { SetWindowTextW(de(b.pagina, b.id + 20), (std::to_wstring(v) + b.unidad).c_str()); }
 
 void botones() {
     const int n = int(SendMessageW(de(1, IDC_LISTA), LB_GETCOUNT, 0, 0)), s = int(SendMessageW(de(1, IDC_LISTA), LB_GETCURSEL, 0, 0));
@@ -95,11 +100,16 @@ void rellenar() {
     for (auto& b : kBarras) {
         const Valor g = b.grupo ? grupo(b.grupo) : Valor(); const Valor* v = (b.grupo ? g : g_panel).buscar(b.clave);
         const int n = v && v->tipo == Valor::Numero ? int(std::lround(std::clamp(v->numero, -1e6, 1e6))) : b.defecto;
-        SendMessageW(de(0, b.id), TBM_SETPOS, TRUE, n); ponerTextoBarra(b, n);
+        SendMessageW(de(b.pagina, b.id), TBM_SETPOS, TRUE, n); ponerTextoBarra(b, n);
     }
     const Panel p = leerPanel(g_panel);
     CheckDlgButton(g_pag[0], IDC_NOMBRES, p.medidas.nombres); InvalidateRect(de(0, IDC_FONDO), nullptr, TRUE); InvalidateRect(de(0, IDC_MARCO), nullptr, TRUE);
     llenarAccesos(); llenarEstilos();
+    const bool t = p.tipo == Tipo::Tracker;
+    TCITEMW k{TCIF_TEXT}; k.pszText = const_cast<PWSTR>(t ? L"Tracker" : p.tipo == Tipo::Archivos ? L"Archivos" : L"Accesos"); TabCtrl_SetItem(GetDlgItem(g_dlg, IDC_PESTANAS), 1, &k);
+    for (int id : {IDC_ICONO, IDC_SEPARACION, IDC_NOMBRES}) EnableWindow(de(0, id), !t);
+    CheckRadioButton(g_pag[3], IDC_SIEMPRE, IDC_ALPULSAR, p.siempre ? IDC_SIEMPRE : IDC_ALPULSAR); EnableWindow(de(3, IDC_INTERVALO), p.siempre);
+    SendMessageW(de(3, IDC_ORDEN), CB_SETCURSEL, WPARAM(p.orden), 0); InvalidateRect(de(3, IDC_ACENTO), nullptr, TRUE); colocarPaginas();
     Config c; c.doc = g_raiz; leerGeneral(c);
     CheckDlgButton(g_pag[2], IDC_UNCLIC, c.unClic); CheckDlgButton(g_pag[2], IDC_GUIAS, c.guias);
     g_rellenando = false;
@@ -241,13 +251,13 @@ void ordenAccesos(int id) {
 void elegirColor(int id) {
     static COLORREF propios[16] = {RGB(0x1E, 0x24, 0x30), RGB(255, 255, 255), RGB(0x8C, 0xC6, 0x3F), RGB(0, 0xA9, 0x9D), RGB(0xF7, 0x93, 0x1E), RGB(0xC6, 0x9C, 0x6D), RGB(0xD4, 0x14, 0x5A), RGB(0x1B, 0x14, 0x64),
                                    RGB(0, 0x71, 0xBC), RGB(0x29, 0xAB, 0xE2), RGB(0, 0x92, 0x45), RGB(128, 128, 128), RGB(64, 64, 64), RGB(0, 0, 0), RGB(255, 255, 255), RGB(255, 255, 255)};
-    const Panel p = leerPanel(g_panel); const unsigned c = id == IDC_FONDO ? p.fondo : p.colorMarco;
+    const unsigned c = colorDe(id);
     CHOOSECOLORW k{sizeof k}; k.hwndOwner = g_dlg; k.lpCustColors = propios; k.rgbResult = RGB(c >> 16 & 255, c >> 8 & 255, c & 255); k.Flags = CC_FULLOPEN | CC_RGBINIT;
     if (!ChooseColorW(&k)) return;
     char t[8]; sprintf_s(t, "#%02X%02X%02X", GetRValue(k.rgbResult), GetGValue(k.rgbResult), GetBValue(k.rgbResult));
     if (id == IDC_FONDO) cambiarPanel("fondo", t);
-    else { Valor g = grupo("marco"); g.poner("color", t); cambiarPanel("marco", std::move(g)); }
-    InvalidateRect(de(0, id), nullptr, TRUE);
+    else { const bool a = id == IDC_ACENTO; Valor g = grupo(a ? "tracker" : "marco"); g.poner(a ? "acento" : "color", t); cambiarPanel(a ? "tracker" : "marco", std::move(g)); }
+    InvalidateRect(de(id == IDC_ACENTO ? 3 : 0, id), nullptr, TRUE);
 }
 
 void ordenEstilos(int id) {
@@ -283,7 +293,7 @@ void ordenEstilos(int id) {
 INT_PTR CALLBACK procPagina(HWND d, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_INITDIALOG) { EnableThemeDialogTexture(d, ETDT_ENABLETAB); return FALSE; }
     if (m == WM_HSCROLL && l && !g_rellenando) {
-        for (auto& b : kBarras) if (de(0, b.id) == HWND(l)) {
+        for (auto& b : kBarras) if (de(b.pagina, b.id) == HWND(l)) {
             const int v = int(SendMessageW(HWND(l), TBM_GETPOS, 0, 0)); ponerTextoBarra(b, v);
             if (b.grupo) { Valor g = grupo(b.grupo); if (auto x = g.buscar(b.clave); x && x->tipo == Valor::Numero && x->numero == v) break; g.poner(b.clave, v); cambiarPanel(b.grupo, std::move(g)); }
             else { if (auto x = g_panel.buscar(b.clave); x && x->tipo == Valor::Numero && x->numero == v) break; cambiarPanel(b.clave, v); }
@@ -291,7 +301,7 @@ INT_PTR CALLBACK procPagina(HWND d, UINT m, WPARAM w, LPARAM l) {
         return TRUE;
     }
     if (m == WM_DRAWITEM) {
-        const auto& i = *reinterpret_cast<DRAWITEMSTRUCT*>(l); const Panel p = leerPanel(g_panel); const unsigned c = i.CtlID == IDC_FONDO ? p.fondo : p.colorMarco;
+        const auto& i = *reinterpret_cast<DRAWITEMSTRUCT*>(l); const unsigned c = colorDe(int(i.CtlID));
         HBRUSH b = CreateSolidBrush(RGB(c >> 16 & 255, c >> 8 & 255, c & 255)); FillRect(i.hDC, &i.rcItem, b); DeleteObject(b);
         FrameRect(i.hDC, &i.rcItem, GetSysColorBrush(COLOR_WINDOWTEXT));
         if (i.itemState & ODS_FOCUS) { RECT r = i.rcItem; InflateRect(&r, -3, -3); DrawFocusRect(i.hDC, &r); }
@@ -302,8 +312,11 @@ INT_PTR CALLBACK procPagina(HWND d, UINT m, WPARAM w, LPARAM l) {
     if (id == IDC_LISTA) {
         if (aviso == LBN_SELCHANGE) botones();
         if (aviso == LBN_DBLCLK) { if (d == g_pag[1]) ordenAccesos(IDC_CAMBIAR); else ordenEstilos(IDC_APLICAR); }
+    } else if (id == IDC_ORDEN) {
+        if (const auto s = SendMessageW(HWND(l), CB_GETCURSEL, 0, 0); aviso == CBN_SELCHANGE && s >= 0 && s < 4) { Valor g = grupo("tracker"); g.poner("orden", kOrdenes[s]); cambiarPanel("tracker", std::move(g)); }
     } else if (aviso == BN_CLICKED) {
-        if (id == IDC_FONDO || id == IDC_MARCO) elegirColor(id);
+        if (id == IDC_FONDO || id == IDC_MARCO || id == IDC_ACENTO) elegirColor(id);
+        else if (id == IDC_SIEMPRE || id == IDC_ALPULSAR) { Valor g = grupo("tracker"); g.poner("siempre", id == IDC_SIEMPRE); cambiarPanel("tracker", std::move(g)); EnableWindow(de(3, IDC_INTERVALO), id == IDC_SIEMPRE); }
         else if (id == IDC_NOMBRES) cambiarPanel("nombres", IsDlgButtonChecked(d, id) == BST_CHECKED);
         else if (id == IDC_UNCLIC) cambiarRaiz("abrir_con", IsDlgButtonChecked(d, id) == BST_CHECKED ? "un_clic" : "doble_clic");
         else if (id == IDC_GUIAS) cambiarRaiz("guias", IsDlgButtonChecked(d, id) == BST_CHECKED);
@@ -315,8 +328,8 @@ INT_PTR CALLBACK procPagina(HWND d, UINT m, WPARAM w, LPARAM l) {
 
 void colocarPaginas() {
     HWND t = GetDlgItem(g_dlg, IDC_PESTANAS); RECT r; GetWindowRect(t, &r); MapWindowPoints(nullptr, g_dlg, reinterpret_cast<POINT*>(&r), 2);
-    TabCtrl_AdjustRect(t, FALSE, &r); const int s = TabCtrl_GetCurSel(t);
-    for (int i = 0; i < 3; ++i) if (g_pag[i]) SetWindowPos(g_pag[i], HWND_TOP, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | (i == s ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
+    TabCtrl_AdjustRect(t, FALSE, &r); int s = TabCtrl_GetCurSel(t); if (s == 1 && leerPanel(g_panel).tipo == Tipo::Tracker) s = 3;
+    for (int i = 0; i < 4; ++i) if (g_pag[i]) SetWindowPos(g_pag[i], HWND_TOP, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | (i == s ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
 }
 
 INT_PTR CALLBACK procEditor(HWND d, UINT m, WPARAM w, LPARAM l) {
@@ -324,8 +337,9 @@ INT_PTR CALLBACK procEditor(HWND d, UINT m, WPARAM w, LPARAM l) {
         case WM_INITDIALOG: {
             g_dlg = d; HWND t = GetDlgItem(d, IDC_PESTANAS); int i = 0;
             for (auto n : {L"Aspecto", L"Accesos", L"Estilos y opciones"}) { TCITEMW k{TCIF_TEXT}; k.pszText = const_cast<PWSTR>(n); TabCtrl_InsertItem(t, i++, &k); }
-            i = 0; for (int id : {IDD_ASPECTO, IDD_ACCESOS, IDD_ESTILOS}) g_pag[i++] = CreateDialogParamW(g_inst, MAKEINTRESOURCEW(id), d, procPagina, 0);
-            for (auto& b : kBarras) SendMessageW(de(0, b.id), TBM_SETRANGE, TRUE, MAKELPARAM(b.min, b.max));
+            i = 0; for (int id : {IDD_ASPECTO, IDD_ACCESOS, IDD_ESTILOS, IDD_TRACKER}) g_pag[i++] = CreateDialogParamW(g_inst, MAKEINTRESOURCEW(id), d, procPagina, 0);
+            for (auto& b : kBarras) SendMessageW(de(b.pagina, b.id), TBM_SETRANGE, TRUE, MAKELPARAM(b.min, b.max));
+            for (auto n : {L"CPU", L"RAM", L"GPU", L"Lectura y escritura"}) SendMessageW(de(3, IDC_ORDEN), CB_ADDSTRING, 0, LPARAM(n));
             colocarPaginas();
             Valor q; q.poner("orden", "leer");
             if (!pedir(std::move(q))) { MessageBoxW(d, L"Repisa no está en marcha.", L"Repisa", MB_ICONWARNING); EndDialog(d, 0); return TRUE; }
@@ -342,7 +356,7 @@ INT_PTR CALLBACK procEditor(HWND d, UINT m, WPARAM w, LPARAM l) {
             SetWindowLongPtrW(d, DWLP_MSGRESULT, 1); return TRUE;
         }
         case WM_NOTIFY: if (reinterpret_cast<NMHDR*>(l)->code == TCN_SELCHANGE) colocarPaginas(); return FALSE;
-        case WM_SIZE: if (w != SIZE_MINIMIZED && g_pag[2]) colocarPaginas(); return FALSE;
+        case WM_SIZE: if (w != SIZE_MINIMIZED && g_pag[3]) colocarPaginas(); return FALSE;
         case WM_COMMAND: if (LOWORD(w) == IDCANCEL) { EndDialog(d, 0); return TRUE; } return FALSE;
         case WM_CLOSE: EndDialog(d, 0); return TRUE;
     }

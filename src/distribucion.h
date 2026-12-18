@@ -11,10 +11,15 @@ namespace distribucion {
 struct Tam { int w = 0, h = 0; bool operator==(const Tam&) const = default; };
 struct Caja { int x = 0, y = 0, w = 0, h = 0; bool operator==(const Caja&) const = default; };
 
+// Cuadrícula: icono con el nombre debajo. Lista: icono con el nombre al lado. Monitor: un solo bloque de texto.
+enum class Forma { Cuadricula, Lista, Monitor };
+
 // Medidas a escala 100 %.
 struct Medidas {
     double icono = 48, separacion = 16, margen = 14, radio = 18, marco = 1;
     bool nombres = true;
+    Forma forma = Forma::Cuadricula;
+    double texto = 12;   // solo en el monitor
     bool operator==(const Medidas&) const = default;
 };
 
@@ -24,12 +29,18 @@ struct Metrica { int icono = 48, celdaW = 48, celdaH = 48, sep = 16, margen = 14
 inline int px(double v, int ppp) { return static_cast<int>(std::lround(v * ppp / 96.0)); }
 
 inline constexpr double kAnchoNombre = 76, kAltoNombre = 32, kHuecoNombre = 4;
+inline constexpr double kAnchoNombreLista = 150, kAltoNombreLista = 20, kHuecoNombreLista = 8;
+inline constexpr double kAnchoMonitor = 29, kAltoMonitor = 21;   // en tamaños de letra
 
 inline Metrica metrica(const Medidas& m, int ppp) {
     Metrica r;
     r.icono = std::max(8, px(m.icono, ppp));
     r.celdaW = m.nombres ? std::max(r.icono, px(kAnchoNombre, ppp)) : r.icono;
     r.celdaH = r.icono + (m.nombres ? px(kHuecoNombre + kAltoNombre, ppp) : 0);
+    if (m.forma == Forma::Lista) {
+        r.celdaW = r.icono + (m.nombres ? px(kHuecoNombreLista + kAnchoNombreLista, ppp) : 0);
+        r.celdaH = m.nombres ? std::max(r.icono, px(kAltoNombreLista, ppp)) : r.icono;
+    } else if (m.forma == Forma::Monitor) { r.celdaW = px(m.texto * kAnchoMonitor, ppp); r.celdaH = px(m.texto * kAltoMonitor, ppp); }
     r.sep = std::max(0, px(m.separacion, ppp));
     // La esquina de un icono no debe asomar por la curva del panel ni pisar el marco.
     const double curva = (m.marco + m.radio * (1 - std::sqrt(0.5))) * ppp / 96.0;

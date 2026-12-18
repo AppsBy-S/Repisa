@@ -6,16 +6,22 @@
 //    escritorio). Por eso quedan sobre el fondo, detrás de las demás y visibles con Win+D. Windows las
 //    destruye si muere el Explorador; Control las vuelve a crear al recibir «TaskbarCreated».
 // El editor es otro proceso (Repisa.exe --editor), para que al cerrarse libere toda su memoria.
-// En reposo no hay temporizadores: los que se usan son de un solo disparo.
+// En reposo no hay temporizadores: los que se usan son de un solo disparo. La excepción es el Tracker con
+// «Siempre actualizado», que vuelve a armar el suyo mientras la pantalla está encendida y la sesión abierta.
 #include "config.h"
 #include "dibujo.h"
 #include "iconos.h"
 #include "mensajes.h"
+#include "tracker.h"
 #include <windowsx.h>
 #include <shellapi.h>
 #include <shellscalingapi.h>
+#include <dwmapi.h>
 #include <shlobj.h>
+#include <wtsapi32.h>
 #include <memory>
+#pragma comment(lib, "dwmapi")
+#pragma comment(lib, "wtsapi32")
 #pragma comment(lib, "shcore")
 #pragma comment(lib, "advapi32")
 using Microsoft::WRL::ComPtr;
@@ -27,8 +33,8 @@ namespace {
 constexpr wchar_t kClaseSombra[] = L"RepisaSombra", kClaseGuia[] = L"RepisaGuia", kClaseAviso[] = L"RepisaAviso";
 constexpr unsigned kAcento = 0x4CC2FF;
 constexpr UINT WM_PAPELERA = WM_APP + 1;
-enum Reloj : UINT_PTR { RelojColocar = 1, RelojRepaso, RelojConectar, RelojPapelera, RelojGuardar, RelojArchivo, RelojAviso };
-enum Orden : UINT { OrdenEditar = 1, OrdenPersonalizar, OrdenNuevo, OrdenEliminar, OrdenSalir, OrdenAbrir, OrdenQuitar };
+enum Reloj : UINT_PTR { RelojColocar = 1, RelojRepaso, RelojConectar, RelojPapelera, RelojGuardar, RelojArchivo, RelojAviso, RelojTracker };
+enum Orden : UINT { OrdenEditar = 1, OrdenPersonalizar, OrdenNuevo, OrdenEliminar, OrdenSalir, OrdenAbrir, OrdenQuitar, OrdenNuevoArchivos, OrdenNuevoTracker, OrdenSiempre, OrdenAlPulsar };
 
 struct Vivo {
     Valor json; Panel p;             // lo guardado
@@ -37,6 +43,7 @@ struct Vivo {
     bool reducido = false;
     std::optional<Caja> base;        // tamaño antes de usar el editor: al bajar un valor, el panel vuelve a él
     std::vector<Icono> iconos; std::vector<Caja> celdas;
+    EstadoTracker estado; mutable std::vector<ZonaTitulo> titulos;   // solo en el Tracker
     int encima = -1; bool raton = false, recibiendo = false;
     int n() const { return int(p.accesos.size()); }
 };
@@ -51,6 +58,9 @@ ULONG g_avisoPapelera = 0;
 int g_reintentos = 0;
 bool g_edicion = false, g_pendiente = false;
 
+std::unique_ptr<Medidor> g_medidor; bool g_midiendo = false, g_frio = true, g_apagada = false, g_bloqueada = false;
+HPOWERNOTIFY g_avisoPantalla = nullptr;
+
 bool g_hayPantalla = false;
 Caja g_zona; POINT g_origen{}; int g_ppp = 96;
 
@@ -59,6 +69,8 @@ struct { Vivo* v = nullptr; int acceso = -1; unsigned bordes = 0; POINT inicio{}
 
 Metrica medida(const Vivo& v) { return metrica(v.medidas, g_ppp); }
 void recargarDeDisco(bool avisar);
+void arrancarTracker();
+bool esTracker(const Vivo& v) { return v.p.tipo == Tipo::Tracker; }
 
 Vivo* porId(int id) { for (auto& v : g_vivos) if (v->p.id == id) return v.get(); return nullptr; }
 HWND editor() { return FindWindowW(kClaseEditor, nullptr); }
@@ -121,14 +133,23 @@ HMONITOR pantallaIntegrada() {
 
 // ---------------------------------------------------------------- Dibujo
 
+bool textoOscuro(const Panel& p) {   // sobre paneles claros
+    const double luz = (0.299 * (p.fondo >> 16 & 255) + 0.587 * (p.fondo >> 8 & 255) + 0.114 * (p.fondo & 255)) / 255;
+    return p.opacidad > 0.5 && luz > 0.6;
+}
+
+Caja cajaIcono(const Vivo& v, int i) {
+    const int k = medida(v).icono; const auto& c = v.celdas[i];
+    if (v.medidas.forma == Forma::Lista) return {c.x, c.y + (c.h - k) / 2, k, k};
+    return {c.x + (c.w - k) / 2, c.y, k, k};
+}
+
 void textos(const Vivo& v, ID2D1RenderTarget* rt, ID2D1SolidColorBrush* pincel, const Metrica& m) {
     IDWriteFactory* dw = fabricaTexto(); ComPtr<IDWriteTextFormat> f; const float e = g_ppp / 96.0f;
     if (!dw || FAILED(dw->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 12 * e, L"es-ES", &f))) return;
     f->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
     f->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, 16 * e, 12.5f * e);
-    const auto& p = v.p;
-    const double luz = (0.299 * (p.fondo >> 16 & 255) + 0.587 * (p.fondo >> 8 & 255) + 0.114 * (p.fondo & 255)) / 255;
-    const bool oscuro = p.opacidad > 0.5 && luz > 0.6;   // texto oscuro sobre paneles claros
+    const auto& p = v.p; const bool oscuro = textoOscuro(p), lista = v.medidas.forma == Forma::Lista;
     auto escribir = [&](const std::wstring& t, float x, float y, float w, float h, float a) {
         ComPtr<IDWriteTextLayout> l;
         if (t.empty() || FAILED(dw->CreateTextLayout(t.c_str(), UINT32(t.size()), f.Get(), w, h, &l))) return;
@@ -138,22 +159,24 @@ void textos(const Vivo& v, ID2D1RenderTarget* rt, ID2D1SolidColorBrush* pincel, 
     };
     if (!v.n()) {   // panel vacío
         f->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        escribir(L"Arrastra aquí tus accesos", 6 * e, 0, std::max(1.0f, v.caja.w - 12 * e), float(v.caja.h), 0.9f);
+        escribir(lista ? L"Arrastra aquí tus archivos" : L"Arrastra aquí tus accesos", 6 * e, 0, std::max(1.0f, v.caja.w - 12 * e), float(v.caja.h), 0.9f);
         return;
     }
     if (!v.medidas.nombres) return;
     ComPtr<IDWriteInlineObject> puntos; dw->CreateEllipsisTrimmingSign(f.Get(), &puntos);
     const DWRITE_TRIMMING corte{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0}; f->SetTrimming(&corte, puntos.Get());
+    if (lista) { f->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING); f->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); f->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP); }
     for (int i = 0; i < int(v.celdas.size()); ++i) {
         const auto& c = v.celdas[i];
-        escribir(p.accesos[i].nombre, float(c.x), float(c.y + m.icono + px(kHuecoNombre, g_ppp)), float(c.w), float(kAltoNombre * e), v.iconos[i].existe ? 1.0f : 0.5f);
+        if (lista) { const int x = m.icono + px(kHuecoNombreLista, g_ppp); escribir(p.accesos[i].nombre, float(c.x + x), float(c.y), float(c.w - x), float(c.h), v.iconos[i].existe ? 1.0f : 0.5f); }
+        else escribir(p.accesos[i].nombre, float(c.x), float(c.y + m.icono + px(kHuecoNombre, g_ppp)), float(c.w), float(kAltoNombre * e), v.iconos[i].existe ? 1.0f : 0.5f);
     }
 }
 
 // Botón «×» para quitar un acceso en modo edición.
 Caja botonQuitar(const Vivo& v, int i) {
-    const auto m = medida(v); const auto& c = v.celdas[i]; const int d = px(18, g_ppp);
-    return {c.x + (c.w + m.icono) / 2 - d * 2 / 3, std::max(0, c.y - d / 3), d, d};
+    const auto c = cajaIcono(v, i); const int d = px(18, g_ppp);
+    return {c.x + c.w - d * 2 / 3, std::max(0, c.y - d / 3), d, d};
 }
 
 void dibujar(const Vivo& v, ID2D1RenderTarget* rt) {
@@ -169,6 +192,7 @@ void dibujar(const Vivo& v, ID2D1RenderTarget* rt) {
         const float k = marco / 2, rk = std::max(0.0f, r - k);
         rt->DrawRoundedRectangle({{k, k, W - k, H - k}, rk, rk}, pincel.Get(), marco);
     }
+    if (esTracker(v)) v.titulos = dibujarTracker(rt, p, v.estado, v.caja.w, v.caja.h, g_ppp, textoOscuro(p));
     for (int i = 0; i < int(v.celdas.size()); ++i) {
         const auto& c = v.celdas[i]; const bool llevado = g_arr.v == &v && g_arr.acceso == i;
         if ((i == v.encima && !g_edicion) || llevado) {
@@ -179,11 +203,11 @@ void dibujar(const Vivo& v, ID2D1RenderTarget* rt) {
         const auto& ic = v.iconos[i]; ComPtr<ID2D1Bitmap> b;
         const auto props = D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
         if (ic.lado && SUCCEEDED(rt->CreateBitmap({UINT32(ic.lado), UINT32(ic.lado)}, ic.px.data(), ic.lado * 4, props, &b))) {
-            const float x = float(c.x + (c.w - ic.lado) / 2), y = float(c.y);
+            const auto q = cajaIcono(v, i); const float x = float(q.x), y = float(q.y);
             rt->DrawBitmap(b.Get(), D2D1::RectF(x, y, x + ic.lado, y + ic.lado), ic.existe ? 1.0f : 0.4f, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
         }
     }
-    textos(v, rt, pincel.Get(), m);
+    if (!esTracker(v)) textos(v, rt, pincel.Get(), m);
     if (g_edicion) {
         for (int i = 0; i < int(v.celdas.size()); ++i) {
             const auto q = botonQuitar(v, i); const float cx = q.x + q.w / 2.0f, cy = q.y + q.h / 2.0f, k = q.w * 0.2f;
@@ -276,7 +300,7 @@ bool cambiar(Vivo& v, Valor nuevo, bool desdeEditor = false) {
         if (!v.reducido) v.medidas = v.p.medidas;
     }
     v.encima = -1;
-    cargarIconos(v); pintar(v, true); guardarPronto();
+    cargarIconos(v); pintar(v, true); guardarPronto(); arrancarTracker();
     return true;
 }
 
@@ -331,6 +355,81 @@ void colocarTodo() {
     g_ppp = int(x); g_origen = {mi.rcMonitor.left, mi.rcMonitor.top};
     g_zona = {mi.rcWork.left - g_origen.x, mi.rcWork.top - g_origen.y, mi.rcWork.right - mi.rcWork.left, mi.rcWork.bottom - mi.rcWork.top};
     for (auto& v : g_vivos) colocarPanel(*v);
+    arrancarTracker();
+}
+
+// ---------------------------------------------------------------- Tracker
+
+// Si otras ventanas tapan el panel entero, no hace falta leer nada. Solo cuentan las que seguro son opacas.
+bool tapado(const Vivo& v) {
+#ifdef REPISA_PRUEBA
+    if (GetEnvironmentVariableW(L"REPISA_SIEMPRE_VISIBLE", nullptr, 0)) return false;   // para medir el consumo sin despejar el escritorio
+#endif
+    RECT r; if (!v.h || !IsWindowVisible(v.h) || !GetWindowRect(v.h, &r)) return true;
+    HRGN queda = CreateRectRgnIndirect(&r), otra = CreateRectRgn(0, 0, 0, 0); bool si = false;
+    for (HWND h = GetTopWindow(nullptr); h && h != v.h && !si; h = GetWindow(h, GW_HWNDNEXT)) {
+        const auto ex = GetWindowLongPtrW(h, GWL_EXSTYLE); RECT k; BOOL oculta = FALSE;
+        if (!IsWindowVisible(h) || IsIconic(h) || (ex & (WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP))) continue;
+        if (SUCCEEDED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &oculta, sizeof oculta)) && oculta) continue;
+        if (FAILED(DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &k, sizeof k))) continue;
+        SetRectRgn(otra, k.left, k.top, k.right, k.bottom);
+        si = CombineRgn(queda, queda, otra, RGN_DIFF) == NULLREGION;
+    }
+    DeleteObject(queda); DeleteObject(otra);
+    return si;
+}
+
+void pararTracker() { KillTimer(g_control, RelojTracker); g_midiendo = false; g_frio = true; g_medidor.reset(); }
+
+// Los porcentajes salen de comparar dos lecturas. Por eso la primera solo prepara y el dato llega un poco después.
+void latido() {
+    g_midiendo = false;
+    if (!g_hayPantalla || g_apagada || g_bloqueada) { pararTracker(); return; }
+    std::vector<Vivo*> tocan_; int espera = 0;
+    for (auto& v : g_vivos) if (esTracker(*v)) {
+        if (v->p.siempre) espera = espera ? std::min(espera, v->p.intervalo) : v->p.intervalo;
+        if (v->estado.midiendo || !v->estado.datos.valida || (v->p.siempre && !tapado(*v))) tocan_.push_back(v.get());
+    }
+    if (tocan_.empty() && !espera) { pararTracker(); return; }
+    UINT ms = UINT(espera) * 1000;
+    if (tocan_.empty()) g_frio = true;   // todo tapado: solo se mira si sigue así
+    else if (g_frio || !g_medidor) {
+        if (!g_medidor) g_medidor = std::make_unique<Medidor>();
+        g_medidor->empezar(); g_frio = false; ms = 700;
+    } else {
+        const Instantanea d = g_medidor->leer(); SYSTEMTIME t; GetLocalTime(&t); wchar_t hora[16]; swprintf_s(hora, L"%02d:%02d:%02d", t.wHour, t.wMinute, t.wSecond);
+        for (auto* v : tocan_) {
+            auto& e = v->estado; e.datos = d; e.hora = hora; e.midiendo = false;
+            e.cpu.push_back(d.cpu); while (e.cpu.size() > kHistorial) e.cpu.pop_front();
+            pintar(*v);
+        }
+        if (!espera) { pararTracker(); return; }   // «Actualizar al pulsar»: no queda nada en marcha
+    }
+    g_midiendo = true; SetTimer(g_control, RelojTracker, ms, nullptr);
+}
+
+void arrancarTracker() { if (!g_midiendo && std::any_of(g_vivos.begin(), g_vivos.end(), [](auto& v) { return esTracker(*v) && (v->p.siempre || !v->estado.datos.valida); })) latido(); }
+
+void medirAhora(Vivo& v) {
+    if (v.estado.midiendo) return;
+    v.estado.midiendo = true; pintar(v);
+    if (!g_midiendo) latido();
+}
+
+void ajustarTracker(Vivo& v, const char* clave, Valor x) {
+    Valor j = v.json, t; if (auto k = j.buscar("tracker"); k && k->tipo == Valor::Objeto) t = *k;
+    t.poner(clave, std::move(x)); j.poner("tracker", std::move(t));
+    if (cambiar(v, std::move(j))) avisarEditor(v);
+}
+
+const ZonaTitulo* tituloEn(const Vivo& v, POINT p) {
+    for (auto& z : v.titulos) if (p.x >= z.r.left && p.x < z.r.right && p.y >= z.r.top && p.y < z.r.bottom) return &z;
+    return nullptr;
+}
+
+void pulsarTracker(Vivo& v, POINT p) {
+    if (auto* z = tituloEn(v, p)) ajustarTracker(v, "orden", z->columna == Columna::Ram ? "ram" : z->columna == Columna::Gpu ? "gpu" : z->columna == Columna::Es ? "es" : "cpu");
+    else if (!v.p.siempre) medirAhora(v);
 }
 
 // ---------------------------------------------------------------- Arrastrar y soltar desde fuera
@@ -347,8 +446,8 @@ public:
 
     STDMETHODIMP DragEnter(IDataObject* d, DWORD, POINTL p, DWORD* e) override {
         vale_ = tiene(d, CF_HDROP) || tiene(d, formato(CFSTR_SHELLIDLIST)) || tiene(d, formato(CFSTR_INETURLW));
+        Vivo* v = porId(id_); if (v && esTracker(*v)) vale_ = false;
         *e = efecto(*e);
-        Vivo* v = porId(id_);
         if (v && SUCCEEDED(CoCreateInstance(CLSID_DragDropHelper, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&ayuda_)))) { POINT q{p.x, p.y}; ayuda_->DragEnter(v->h, d, &q, *e); }
         if (v && *e) { v->recibiendo = true; pintar(*v); }
         return S_OK;
@@ -442,9 +541,10 @@ void conectar() {
 }
 
 void poblar() {
-    for (auto& v : g_vivos) cerrarVentanas(*v);
+    std::vector<std::pair<int, EstadoTracker>> antes;   // el historial sobrevive a la recarga
+    for (auto& v : g_vivos) { cerrarVentanas(*v); if (esTracker(*v)) antes.emplace_back(v->p.id, std::move(v->estado)); }
     g_vivos.clear();
-    for (auto& j : g_cfg.doc.buscar("paneles")->lista) { auto v = std::make_unique<Vivo>(); v->json = j; v->p = leerPanel(j); g_vivos.push_back(std::move(v)); }
+    for (auto& j : g_cfg.doc.buscar("paneles")->lista) { auto v = std::make_unique<Vivo>(); v->json = j; v->p = leerPanel(j); for (auto& [id, e] : antes) if (id == v->p.id) v->estado = std::move(e); g_vivos.push_back(std::move(v)); }
 }
 
 // Alguien ha cambiado config.json con otro programa: se aplica al momento.
@@ -497,14 +597,20 @@ void personalizar(const Vivo& v) {
     else lanzar(L"--editor " + std::to_wstring(v.p.id));
 }
 
-void nuevoPanel(const Vivo& modelo) {
+void nuevoPanel(const Vivo& modelo, Tipo tipo) {
     Valor j; int id = 1;
     for (auto& v : g_vivos) id = std::max(id, v->p.id + 1);
     for (auto k : kClavesEstilo) if (auto x = modelo.json.buscar(k)) j.poner(k, *x);
     j.poner("id", id); j.poner("accesos", Valor::vacia());
+    if (tipo == Tipo::Archivos) { j.poner("tipo", "archivos"); j.poner("icono", 32); j.poner("separacion", 8); j.poner("nombres", true); }
+    if (tipo == Tipo::Tracker) {
+        Valor t; t.poner("siempre", true); t.poner("cada", 2); t.poner("orden", "cpu"); t.poner("texto", 12); t.poner("acento", "#FC4D0A");
+        j.poner("tipo", "tracker"); j.poner("tracker", std::move(t)); j.poner("fondo", "#000000"); j.poner("opacidad", 70);
+    }
     auto v = std::make_unique<Vivo>(); v->json = std::move(j); v->p = leerPanel(v->json);
     const auto m = metrica(v->p.medidas, g_ppp);
-    Caja c{0, 0, std::min(g_zona.w, anchoPara(2, m)), std::min(g_zona.h, altoPara(1, m))};
+    Caja c{0, 0, std::min(g_zona.w, anchoPara(tipo == Tipo::Accesos ? 2 : 1, m)), std::min(g_zona.h, altoPara(tipo == Tipo::Archivos ? 4 : 1, m))};
+    if (tipo == Tipo::Tracker) c = {0, 0, std::min(g_zona.w, px(400, g_ppp)), std::min(g_zona.h, px(460, g_ppp))};
     const int s = px(20, g_ppp); bool libre = false;
     for (int y = g_zona.y + s; !libre && y + c.h <= g_zona.y + g_zona.h; y += s) for (int x = g_zona.x + s; !libre && x + c.w <= g_zona.x + g_zona.w; x += s) {
         libre = std::none_of(g_vivos.begin(), g_vivos.end(), [&](auto& o) { return tocan({x - s / 2, y - s / 2, c.w + s, c.h + s}, o->caja); });
@@ -513,7 +619,7 @@ void nuevoPanel(const Vivo& modelo) {
     if (!libre) { c.x = modelo.caja.x + s; c.y = modelo.caja.y + s; }
     ponerCaja(*v, encajar(c, g_zona));
     g_vivos.push_back(std::move(v));
-    g_edicion = true; conectar(); guardarYa();
+    ponerEdicion(tipo != Tipo::Tracker || g_edicion); conectar(); guardarYa();
 }
 
 void eliminarPanel(int id) {
@@ -527,7 +633,12 @@ void eliminarPanel(int id) {
 }
 
 void menu(Vivo& v, POINT p, int acceso) {
-    const int id = v.p.id; HMENU m = CreatePopupMenu();
+    const int id = v.p.id; const bool tracker = esTracker(v); HMENU m = CreatePopupMenu();
+    if (tracker) {
+        AppendMenuW(m, v.p.siempre ? MF_STRING | MF_CHECKED : MF_STRING, OrdenSiempre, L"Siempre actualizado");
+        AppendMenuW(m, v.p.siempre ? MF_STRING : MF_STRING | MF_CHECKED, OrdenAlPulsar, L"Actualizar al pulsar");
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    }
     const std::wstring nombre = acceso >= 0 ? v.p.accesos[acceso].nombre : L""; std::wstring visible;
     for (wchar_t c : nombre) { visible += c; if (c == L'&') visible += c; }
     if (acceso >= 0) {
@@ -537,7 +648,9 @@ void menu(Vivo& v, POINT p, int acceso) {
     }
     AppendMenuW(m, MF_STRING, OrdenEditar, g_edicion ? L"Terminar edición" : L"Modo edición");
     AppendMenuW(m, MF_STRING, OrdenPersonalizar, L"Personalizar…");
-    AppendMenuW(m, MF_STRING, OrdenNuevo, L"Nuevo panel");
+    AppendMenuW(m, MF_STRING, OrdenNuevo, L"Nuevo panel de accesos");
+    AppendMenuW(m, MF_STRING, OrdenNuevoArchivos, L"Nuevo panel de archivos");
+    AppendMenuW(m, MF_STRING, OrdenNuevoTracker, L"Nuevo Tracker");
     AppendMenuW(m, g_vivos.size() > 1 ? MF_STRING : MF_STRING | MF_GRAYED, OrdenEliminar, L"Eliminar panel…");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, OrdenSalir, L"Salir");
@@ -553,7 +666,10 @@ void menu(Vivo& v, POINT p, int acceso) {
     switch (o) {
         case OrdenEditar: ponerEdicion(!g_edicion); break;
         case OrdenPersonalizar: personalizar(*w); break;
-        case OrdenNuevo: if (g_hayPantalla) nuevoPanel(*w); break;
+        case OrdenNuevo: if (g_hayPantalla) nuevoPanel(*w, Tipo::Accesos); break;
+        case OrdenNuevoArchivos: if (g_hayPantalla) nuevoPanel(*w, Tipo::Archivos); break;
+        case OrdenNuevoTracker: if (g_hayPantalla) nuevoPanel(*w, Tipo::Tracker); break;
+        case OrdenSiempre: case OrdenAlPulsar: if (tracker) ajustarTracker(*w, "siempre", o == OrdenSiempre); break;
         case OrdenEliminar: eliminarPanel(id); break;
         case OrdenAbrir: if (mismo) abrir(*w, acceso); break;
         case OrdenQuitar: if (mismo) quitar(*w, acceso); break;
@@ -572,7 +688,7 @@ bool peticion(const Valor& m) {
     if (o->texto == "panel" && v) {
         const Valor* c = m.buscar("panel"); if (!c || c->tipo != Valor::Objeto) return false;
         Valor j = v->json;
-        for (auto& [k, x] : c->objeto) if (k == "accesos" || std::find(std::begin(kClavesEstilo), std::end(kClavesEstilo), k) != std::end(kClavesEstilo)) j.poner(k, x);
+        for (auto& [k, x] : c->objeto) if (k == "accesos" || k == "tracker" || std::find(std::begin(kClavesEstilo), std::end(kClavesEstilo), k) != std::end(kClavesEstilo)) j.poner(k, x);
         if (cambiar(*v, std::move(j), true)) return true;
         avisarEditor(*v); return false;
     }
@@ -603,8 +719,8 @@ int accesoEn(const Vivo& v, POINT p) {
     return -1;
 }
 int iconoEn(const Vivo& v, POINT p) {
-    const int i = accesoEn(v, p); const auto m = medida(v);
-    return i >= 0 && dentro({v.celdas[i].x + (v.celdas[i].w - m.icono) / 2, v.celdas[i].y, m.icono, m.icono}, p) ? i : -1;
+    const int i = accesoEn(v, p);
+    return i >= 0 && dentro(cajaIcono(v, i), p) ? i : -1;
 }
 int quitarEn(const Vivo& v, POINT p) {
     for (int i = 0; i < int(v.celdas.size()); ++i) if (dentro(botonQuitar(v, i), p)) return i;
@@ -621,7 +737,7 @@ unsigned bordesEn(const Vivo& v, POINT p) {
 }
 
 LPCWSTR cursorEn(const Vivo& v, POINT p) {
-    if (!g_edicion) return IDC_ARROW;
+    if (!g_edicion) return esTracker(v) && (!v.p.siempre || tituloEn(v, p)) ? IDC_HAND : IDC_ARROW;
     unsigned b = g_arr.bordes;
     if (g_arr.v) { if (g_arr.acceso >= 0) return IDC_HAND; }
     else { if (quitarEn(v, p) >= 0) return IDC_ARROW; b = bordesEn(v, p); if (!b && iconoEn(v, p) >= 0) return IDC_HAND; }
@@ -689,7 +805,7 @@ void terminarArrastre() {
     soltarArrastre();
     if (acceso >= 0) {
         POINT s; GetCursorPos(&s); HWND h = WindowFromPoint(s); Vivo* otro = nullptr;
-        for (auto& o : g_vivos) if (o->h == h && o.get() != v) otro = o.get();
+        for (auto& o : g_vivos) if (o->h == h && o.get() != v && !esTracker(*o)) otro = o.get();
         if (otro) {   // soltado sobre otro panel: pasa allí, si cabe
             Valor x = accesosDe(v->json)->lista[acceso], j = otro->json; accesosDe(j)->lista.push_back(x);
             if (cambiar(*otro, std::move(j))) { avisarEditor(*otro); quitar(*v, acceso); }
@@ -734,6 +850,7 @@ LRESULT CALLBACK procPanel(HWND h, UINT msg, WPARAM w, LPARAM l) {
         case WM_LBUTTONDOWN: if (g_edicion) empezarArrastre(*v, p); return 0;
         case WM_LBUTTONUP:
             if (g_arr.v) terminarArrastre();
+            else if (esTracker(*v)) { if (!g_edicion) pulsarTracker(*v, p); }
             else if (!g_edicion && g_cfg.unClic) abrir(*v, accesoEn(*v, p));
             return 0;
         case WM_LBUTTONDBLCLK:
@@ -771,6 +888,7 @@ LRESULT CALLBACK procControl(HWND h, UINT msg, WPARAM w, LPARAM l) {
                 case RelojRepaso: if (!g_arr.v) colocarTodo(); break;
                 case RelojConectar: conectar(); break;
                 case RelojGuardar: if (g_pendiente) guardarYa(); break;
+                case RelojTracker: latido(); break;
                 case RelojArchivo: recargarDeDisco(false); break;
                 case RelojAviso: if (g_aviso) { DestroyWindow(g_aviso); g_aviso = nullptr; } break;
                 case RelojPapelera:
@@ -782,10 +900,21 @@ LRESULT CALLBACK procControl(HWND h, UINT msg, WPARAM w, LPARAM l) {
                     break;
             }
             return 0;
+        case WM_POWERBROADCAST:
+            if (w == PBT_POWERSETTINGCHANGE && l) {
+                const auto* s = reinterpret_cast<const POWERBROADCAST_SETTING*>(l);
+                if (s->PowerSetting == GUID_CONSOLE_DISPLAY_STATE && s->DataLength >= sizeof(DWORD)) { g_apagada = *reinterpret_cast<const DWORD*>(s->Data) == 0; if (g_apagada) pararTracker(); else arrancarTracker(); }
+            }
+            return TRUE;
+        case WM_WTSSESSION_CHANGE:
+            if (w == WTS_SESSION_LOCK) { g_bloqueada = true; pararTracker(); }
+            if (w == WTS_SESSION_UNLOCK) { g_bloqueada = false; arrancarTracker(); }
+            return 0;
         case WM_QUERYENDSESSION: if (g_pendiente) guardarYa(); return TRUE;
         case WM_DESTROY:
             if (g_pendiente) guardarYa();
             if (g_avisoPapelera) SHChangeNotifyDeregister(g_avisoPapelera);
+            pararTracker(); WTSUnRegisterSessionNotification(h); if (g_avisoPantalla) UnregisterPowerSettingNotification(g_avisoPantalla);
             if (HWND e = editor()) PostMessageW(e, WM_CLOSE, 0, 0);
             for (auto& v : g_vivos) cerrarVentanas(*v);
             if (g_aviso) DestroyWindow(g_aviso);
@@ -827,6 +956,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     // No es una ventana «solo de mensajes» porque esas no reciben los avisos generales de Windows.
     g_control = CreateWindowExW(WS_EX_TOOLWINDOW, kClaseControl, L"Repisa", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, inst, nullptr);
     if (!g_control) return 1;
+    WTSRegisterSessionNotification(g_control, NOTIFY_FOR_THIS_SESSION);
+    g_avisoPantalla = RegisterPowerSettingNotification(g_control, &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
     poblar(); conectar();
 
     // Windows avisa cuando cambia algo en la carpeta de config.json. Es una espera, no un sondeo.

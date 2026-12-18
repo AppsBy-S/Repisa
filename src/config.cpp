@@ -87,6 +87,17 @@ Panel leerPanel(const Valor& p) {
     r.opacidadSombra = num(s, "opacidad", 0, 0, 100) / 100;
     r.tamSombra = num(s, "tamano", 18, 1, 80);
     if (auto v = p.buscar("nombres"); v && v->tipo == Valor::Logico) r.medidas.nombres = v->logico;
+    auto es = [](const Valor* v, const char* t) { return v && v->tipo == Valor::Texto && v->texto == t; };
+    const Valor *tipo = p.buscar("tipo"), *k = p.buscar("tracker");
+    if (es(tipo, "archivos")) { r.tipo = Tipo::Archivos; r.medidas.forma = distribucion::Forma::Lista; }
+    if (es(tipo, "tracker")) {
+        r.tipo = Tipo::Tracker; r.medidas.forma = distribucion::Forma::Monitor;
+        if (auto v = k ? k->buscar("siempre") : nullptr; v && v->tipo == Valor::Logico) r.siempre = v->logico;
+        r.intervalo = int(num(k, "cada", 2, 1, 60)); r.texto = r.medidas.texto = num(k, "texto", 12, 9, 24); r.acento = color(k, "acento", d.acento);
+        const Valor* o = k ? k->buscar("orden") : nullptr;
+        r.orden = es(o, "ram") ? Columna::Ram : es(o, "gpu") ? Columna::Gpu : es(o, "es") ? Columna::Es : Columna::Cpu;
+        return r;   // no lleva accesos
+    }
     // Se conservan todos los elementos, también los incompletos, para que los índices coincidan con el JSON.
     if (auto l = p.buscar("accesos"); l && l->tipo == Valor::Lista)
         for (auto& a : l->lista) {
